@@ -28,7 +28,7 @@ All notable changes to this project will be documented in this file.
 - **A failed first session-history poll is logged, or starts re-authentication,** instead of leaving an unhandled task error.
 - **Re-authentication, reconfiguration and enabling Bluetooth reload the integration once**, not twice.
 - **Diagnostics downloads redact vehicle names and IDs and the OCPP operator name.**
-- **Re-authentication no longer loops when Cognito has forgotten the stored device.** Every login failed and entering the credentials again did not help; the device is now registered again automatically.
+- **Re-authentication cannot loop if the login service rejects the stored device.** This is a safeguard: Ratio's login service had device tracking disabled when checked on 2026-12-24, so the loop could not occur then.
 - **A login-service outage or throttling no longer asks for new credentials.**
 - **`ratio.reconfigure_wifi` sends the password in the format the Ratio app uses**, waits up to 45 s for the charger to join, and reports an error when the charger rejects the network instead of reporting success. The password format has not been confirmed on hardware.
 - **`ratio.ble_probe` reports an error** when the charger rejects the sensor read.
