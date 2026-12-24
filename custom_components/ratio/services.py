@@ -15,6 +15,8 @@ from aioratio.exceptions import (
     RatioAuthError,
     RatioBleConnectionError,
     RatioBleError,
+    RatioBleProtocolError,
+    RatioBleUnsupportedCommandError,
     RatioConnectionError,
     RatioRateLimitError,
 )
@@ -479,9 +481,7 @@ async def _handle_reconfigure_wifi(hass: HomeAssistant, call: ServiceCall) -> No
         )
 
     ssid: str = call.data["ssid"]
-    # aioratio.wifi_connect emits a RuntimeWarning whenever password is not
-    # None (including ""), so pass None for open networks rather than the
-    # empty string the service schema would otherwise yield.
+    # aioratio.wifi_connect takes None for an open network.
     password: str | None = call.data.get("password") or None
 
     async def _run(client: BleClient) -> None:
@@ -503,6 +503,16 @@ async def _handle_reconfigure_wifi(hass: HomeAssistant, call: ServiceCall) -> No
         await coordinator.run_wifi_command(_run)
     except ServiceValidationError:
         raise
+    except (RatioBleProtocolError, RatioBleUnsupportedCommandError) as err:
+        # The charger answered: the command failed, not the connection.
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="command_failed",
+            translation_placeholders={
+                "command": SERVICE_RECONFIGURE_WIFI,
+                "error": str(err),
+            },
+        ) from err
     except (RatioBleConnectionError, RatioBleError, BleakError) as err:
         raise ServiceValidationError(
             translation_domain=DOMAIN,
