@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **A stop right after a start, or a start right after a stop, is no longer dropped** by the charging switch, and a start just after plugging in is no longer refused on old data. A start or stop repeated within 60 s is sent again, and simultaneous calls are sent in order.
+- **Turning the charging switch off now stops a started session whose car draws no power.** The switch shows `off` in that state and ignored the request, so the car could still begin charging later. Turning it on in that state no longer raises an error.
 - **A number write is no longer swallowed** when changing a value back before the cloud has caught up (for example 16 → 20 → 16 A).
 - **Energy statistics stay consistent when the cloud publishes a session late.** The cumulative `sum` could go backwards, and a second session in an hour could overwrite the first; later rows are now recalculated. This does not repair rows already recorded.
 - **A rate limit (429) no longer makes every entity unavailable** when only settings, vehicle or diagnostics requests are limited, and polling now backs off (up to 15 minutes, 60 minutes for session history).

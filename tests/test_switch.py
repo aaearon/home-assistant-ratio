@@ -482,6 +482,23 @@ def _idle() -> ChargerOverview:
     )
 
 
+def _started_idle(**kwargs) -> ChargerOverview:
+    """Started, but the car draws nothing, e.g. because it is full.
+
+    As read from a live charger on 2026-12-24. After a stop only the two
+    allowed flags changed: chargingState and isChargeSessionActive did not.
+    """
+    return _make_overview(
+        **{
+            "charging_state": "VehicleDetected",
+            "session_active": True,
+            "start_allowed": False,
+            "stop_allowed": True,
+            **kwargs,
+        }
+    )
+
+
 def _unplugged() -> ChargerOverview:
     return _make_overview(
         charging_state="Standby", start_allowed=False, stop_allowed=False
@@ -585,8 +602,48 @@ async def test_a_stale_cache_is_reread_before_skipping_or_refusing(
 
 
 @pytest.mark.asyncio
+async def test_turn_off_stops_a_started_session_that_draws_nothing(
+    hass: HomeAssistant, setup_integration, mock_ratio_client: MagicMock
+) -> None:
+    """The switch shows off, but the car could still begin charging later."""
+    client = mock_ratio_client.return_value
+    await _load(hass, setup_integration, client, _started_idle())
+    state = hass.states.get(_entity_id())
+    assert state is not None
+    assert state.state == "off"
+
+    await _call(hass, "turn_off")
+
+    client.stop_charge.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_turn_on_restarts_a_stopped_session_that_is_still_open(
+    hass: HomeAssistant, setup_integration, mock_ratio_client: MagicMock
+) -> None:
+    """The session stays active after a stop, so it is no proof of a start."""
+    client = mock_ratio_client.return_value
+    stopped = _started_idle(start_allowed=True, stop_allowed=False)
+    await _load(hass, setup_integration, client, stopped)
+
+    await _call(hass, "turn_on")
+
+    client.start_charge.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("ov", "service"), [(_charging(), "turn_on"), (_idle(), "turn_off")]
+    ("ov", "service"),
+    [
+        (_charging(), "turn_on"),
+        (_idle(), "turn_off"),
+        pytest.param(_started_idle(), "turn_on", id="started-but-idle"),
+        pytest.param(
+            _started_idle(start_allowed=True, stop_allowed=False),
+            "turn_off",
+            id="stopped-session-still-open",
+        ),
+    ],
 )
 async def test_a_confirmed_noop_reads_once_and_sends_nothing(
     hass: HomeAssistant,
@@ -610,6 +667,18 @@ async def test_a_confirmed_noop_reads_once_and_sends_nothing(
     ("ov", "service", "key"),
     [
         (_unplugged(), "turn_on", "charge_start_not_allowed"),
+        pytest.param(
+            _started_idle(charging_disabled=True),
+            "turn_on",
+            "charge_start_not_allowed",
+            id="disabled",
+        ),
+        pytest.param(
+            _started_idle(charging_state="Error"),
+            "turn_on",
+            "charge_start_not_allowed",
+            id="error",
+        ),
         (
             _make_overview(charging_state="Charging", stop_allowed=False),
             "turn_off",
