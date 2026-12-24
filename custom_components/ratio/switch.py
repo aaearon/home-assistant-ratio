@@ -148,7 +148,7 @@ class RatioChargingSwitch(CoordinatorEntity[RatioCoordinator], SwitchEntity):
         coordinator = self.coordinator
         if coordinator.charge_command_pending(self._serial):
             return True
-        if self.is_on is not start and self._is_allowed(start=start):
+        if self._can_act(start=start):
             return True
         await coordinator.async_refresh()
         # A command sent elsewhere (``ratio.start_charge``) during the read
@@ -159,10 +159,10 @@ class RatioChargingSwitch(CoordinatorEntity[RatioCoordinator], SwitchEntity):
             or coordinator.charge_command_pending(self._serial)
         ):
             return True
-        if self.is_on is start:
-            return False
-        if self._is_allowed(start=start):
+        if self._can_act(start=start):
             return True
+        if self.is_on is start or (start and self._is_started_but_idle()):
+            return False
         ind = self._charger_status().indicators
         state = ind.charging_state if ind is not None else "unknown"
         raise HomeAssistantError(
@@ -171,6 +171,32 @@ class RatioChargingSwitch(CoordinatorEntity[RatioCoordinator], SwitchEntity):
                 "charge_start_not_allowed" if start else "charge_stop_not_allowed"
             ),
             translation_placeholders={"state": str(state)},
+        )
+
+    def _can_act(self, *, start: bool) -> bool:
+        """Whether the cached state says the command is allowed and changes something.
+
+        An allowed stop always does: a started session whose car draws nothing
+        reads as off, yet the car could begin charging at any time.
+        """
+        if start and self.is_on is True:
+            return False
+        return self._is_allowed(start=start)
+
+    def _is_started_but_idle(self) -> bool:
+        """Whether charging was started but the connected car draws nothing.
+
+        Judged by the stop being allowed, not by the session being active: the
+        session stays active after a stop.
+        """
+        status = self._charger_status()
+        if status is None or status.indicators is None:
+            return False
+        ind = status.indicators
+        return bool(
+            status.is_charge_stop_allowed
+            and ind.charging_state == "VehicleDetected"
+            and not ind.is_charging_disabled
         )
 
     def _is_allowed(self, *, start: bool) -> bool:
