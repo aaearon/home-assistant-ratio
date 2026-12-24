@@ -64,6 +64,9 @@ _LOGGER = logging.getLogger(__name__)
 _BACKOFF_INITIAL_S = 1.0
 _BACKOFF_MAX_S = 60.0
 _BACKOFF_BOND_S = 30.0
+# A session with at least one sample that stayed up this long was healthy: its
+# drop reconnects after ``_BACKOFF_INITIAL_S`` instead of a grown backoff.
+_HEALTHY_SESSION_S = 10.0
 _SESSION_TASK_CANCEL_TIMEOUT_S = 2.0
 # Bounded wait on ``_wake_event`` so a missed advert callback after a transport
 # drop can't park the loop indefinitely — the timeout lets the loop fall through
@@ -145,6 +148,7 @@ class RatioBleCoordinator(ActiveBluetoothDataUpdateCoordinator[BleSnapshot]):
         self._wifi_lock: asyncio.Lock = asyncio.Lock()
         self._session_task: asyncio.Task[None] | None = None
         self._client: BleClient | None = None
+        self._session_has_sample = False
         # MAC of whichever advert the picker is currently using. Tracked
         # separately from ``self.address`` (which stays equal to the
         # configured address the parent's address-keyed callbacks were
@@ -371,8 +375,9 @@ class RatioBleCoordinator(ActiveBluetoothDataUpdateCoordinator[BleSnapshot]):
 
         Re-establishes on remote disconnect, gating retries on local-name
         advert arrivals so we don't churn while the charger is genuinely
-        offline. Exponential backoff (1 → 60 s) on connect/transport errors;
-        bond errors jump to ``_BACKOFF_BOND_S`` and surface a repair issue.
+        offline. Exponential backoff (up to 60 s) after every failed or
+        short-lived session, reset by a healthy one; bond errors jump to
+        ``_BACKOFF_BOND_S`` and surface a repair issue.
         """
         backoff = _BACKOFF_INITIAL_S
         try:
@@ -406,13 +411,16 @@ class RatioBleCoordinator(ActiveBluetoothDataUpdateCoordinator[BleSnapshot]):
                     continue
                 self._active_address = device.address
 
-                client = BleClient(device)
-                connect_failed = False
+                client: BleClient | None = None
+                connected_at: float | None = None
+                self._session_has_sample = False
+                bond_failed = False
                 try:
+                    client = BleClient(device)
                     await client.connect()
+                    connected_at = asyncio.get_running_loop().time()
                     self._client = client
                     self._available = True
-                    backoff = _BACKOFF_INITIAL_S
                     await self.async_dismiss_bond_issue()
                     _LOGGER.debug(
                         "BLE session established for %s via %s",
@@ -451,7 +459,7 @@ class RatioBleCoordinator(ActiveBluetoothDataUpdateCoordinator[BleSnapshot]):
                             with contextlib.suppress(asyncio.CancelledError, Exception):
                                 await task
                 except RatioBleNotBondedError as exc:
-                    connect_failed = True
+                    bond_failed = True
                     source, is_proxy = _scanner_info(self.hass, self._active_address)
                     _LOGGER.warning(
                         "BLE bond unrecoverable for %s (scanner=%s, proxy=%s): %s",
@@ -461,26 +469,37 @@ class RatioBleCoordinator(ActiveBluetoothDataUpdateCoordinator[BleSnapshot]):
                         exc,
                     )
                     self._fire_bond_issue()
-                    backoff = _BACKOFF_BOND_S
                 except (RatioBleConnectionError, RatioBleError, BleakError) as exc:
-                    connect_failed = True
                     _LOGGER.debug("BLE session for %s errored: %s", self.serial, exc)
-                    backoff = min(backoff * 2, _BACKOFF_MAX_S)
                 except TimeoutError as exc:
-                    connect_failed = True
                     _LOGGER.debug("BLE session for %s timed out: %s", self.serial, exc)
-                    backoff = min(backoff * 2, _BACKOFF_MAX_S)
+                except Exception:  # noqa: BLE001 — e.g. a malformed sensor frame
+                    _LOGGER.exception(
+                        "Unexpected error in BLE session for %s", self.serial
+                    )
                 finally:
                     self._client = None
                     self._available = False
                     self.async_update_listeners()
-                    with contextlib.suppress(Exception):
-                        await client.disconnect()
+                    if client is not None:
+                        with contextlib.suppress(Exception):
+                            await client.disconnect()
 
-                if connect_failed:
-                    await asyncio.sleep(backoff)
-                # On a clean disconnect (no exception), loop right back and
-                # wait for the next advert without a sleep.
+                healthy = (
+                    self._session_has_sample
+                    and connected_at is not None
+                    and asyncio.get_running_loop().time() - connected_at
+                    >= _HEALTHY_SESSION_S
+                )
+                if bond_failed:
+                    backoff = delay = _BACKOFF_BOND_S
+                elif healthy:
+                    backoff = delay = _BACKOFF_INITIAL_S
+                else:
+                    backoff = delay = min(backoff * 2, _BACKOFF_MAX_S)
+                # Also after a clean disconnect, so a charger that accepts and
+                # drops cannot spin the loop.
+                await asyncio.sleep(delay)
         except asyncio.CancelledError:
             raise
 
@@ -489,6 +508,7 @@ class RatioBleCoordinator(ActiveBluetoothDataUpdateCoordinator[BleSnapshot]):
         version = client.protocol_version
         async for resp in client.poll_sensor_values(period=self._poll_period_s):
             self.data = self._snapshot_from_response(resp, version)
+            self._session_has_sample = True
             self.last_poll_successful = True
             self._available = True
             self.async_update_listeners()

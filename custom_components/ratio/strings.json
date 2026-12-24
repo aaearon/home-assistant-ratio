@@ -185,6 +185,9 @@
     }
   },
   "exceptions": {
+    "no_device_selected": {
+      "message": "Select at least one Ratio charger."
+    },
     "unknown_device": {
       "message": "Unknown device {device_id}."
     },
@@ -252,16 +255,23 @@
   "services": {
     "start_charge": {
       "name": "Start charge",
-      "description": "Start a charge session on the targeted Ratio charger."
+      "description": "Start a charge session on the targeted Ratio charger.",
+      "fields": {
+        "device_id": { "name": "Device", "description": "The Ratio charger(s) to act on." }
+      }
     },
     "stop_charge": {
       "name": "Stop charge",
-      "description": "Stop the active charge session on the targeted Ratio charger."
+      "description": "Stop the active charge session on the targeted Ratio charger.",
+      "fields": {
+        "device_id": { "name": "Device", "description": "The Ratio charger(s) to act on." }
+      }
     },
     "set_schedule": {
       "name": "Set schedule",
       "description": "Replace the weekly charge schedule for the targeted Ratio charger.",
       "fields": {
+        "device_id": { "name": "Device", "description": "The Ratio charger(s) to act on." },
         "slots": {
           "name": "Slots",
           "description": "List of schedule slots, each with a start time, an end time and a list of weekdays."

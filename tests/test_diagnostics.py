@@ -273,3 +273,57 @@ def test_put_bodies_stay_flat_and_sparse() -> None:
         "sunOnDelayMinutes": 2
     }
     assert OcppSettingsUpdate(enabled=True).to_dict() == {"enabled": True}
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_redacts_vehicle_and_operator_identity(
+    hass: HomeAssistant,
+    setup_integration: MockConfigEntry,
+) -> None:
+    """Vehicle names/IDs and the OCPP operator identify the user."""
+    from aioratio.models import CpmsConfig, InstallerOcppSettings, UserSettings
+    from aioratio.models.diagnostics import ChargerDiagnostics, OcppDiagnosticStatus
+    from aioratio.models.settings import UpperLowerLimitSetting
+
+    entry = setup_integration
+    coordinator = entry.runtime_data.coordinator
+    raw = {
+        "value": 16,
+        "vehicleId": "SECRET-raw-id",
+        "vehicleName": "SECRET-raw-name",
+        "cpms": {"centralSystem": "SECRET-raw-operator"},
+        "cpmsName": "SECRET-raw-cpms",
+    }
+    overview = ChargerOverview.from_dict(
+        {
+            "serialNumber": SERIAL,
+            "chargeSessionStatus": {"vehicleId": "SECRET-session-vehicle"},
+        }
+    )
+    coordinator.async_set_updated_data(
+        RatioData(
+            chargers={SERIAL: overview},
+            vehicles=[Vehicle(vehicle_id="SECRET-id", vehicle_name="SECRET-name")],
+            user_settings={
+                SERIAL: UserSettings(
+                    maximum_charging_current=UpperLowerLimitSetting.from_dict(raw)
+                )
+            },
+            diagnostics={
+                SERIAL: ChargerDiagnostics(
+                    ocpp_status=OcppDiagnosticStatus(cpms_name="SECRET-operator")
+                )
+            },
+            ocpp_settings={
+                SERIAL: InstallerOcppSettings(
+                    cpms=CpmsConfig(central_system="SECRET-configured")
+                )
+            },
+            cpms_options={SERIAL: [CpmsConfig(central_system="SECRET-option")]},
+        )
+    )
+    await hass.async_block_till_done()
+
+    result = await async_get_config_entry_diagnostics(hass, entry)
+
+    assert "SECRET" not in str(result)

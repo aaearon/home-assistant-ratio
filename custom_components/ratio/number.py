@@ -13,7 +13,9 @@ from __future__ import annotations
 # break tests. Official HA core integrations (fyta, reolink, snoo, etc.) use
 # the same dynamic-property pattern. The variance error is structurally
 # unavoidable from this side of the HA boundary.
+import asyncio
 import math
+from time import monotonic
 from typing import Any
 
 from aioratio import RatioClient
@@ -32,6 +34,13 @@ from .const import DOMAIN
 from .coordinator import RatioCoordinator
 
 PARALLEL_UPDATES = 1
+
+WRITE_PENDING_SECONDS = 60
+"""How long after a write the cached value may still predate it, in seconds.
+
+The cloud needs up to 17 s to make a PUT readable (issue #80); the margin
+covers a slow outlier.
+"""
 
 
 async def async_setup_entry(
@@ -108,9 +117,19 @@ class _RatioNumberBase(CoordinatorEntity[RatioCoordinator], NumberEntity):
         super().__init__(coordinator)
         self._client = client
         self._serial = serial
-        # Value of the last successful PUT, until the next coordinator update
-        # replaces the cache it was written against. See ``_is_noop()``.
+        # HA does not serialise service calls that target a single entity.
+        self._write_lock = asyncio.Lock()
+        # Value of the last PUT, until the cloud reports it or a read made
+        # after WRITE_PENDING_SECONDS settles the matter. See ``_is_noop()``.
         self._pending_target: int | None = None
+        self._pending_since = 0.0
+        # False while the PUT is in flight and after it raised: it may or may
+        # not have reached the charger.
+        self._pending_accepted = False
+        # Values a read may still report from before the latest write.
+        self._superseded: set[float] = set()
+        # Last settings document seen, to recognise one carried forward.
+        self._last_settings: Any = None
         self._attr_unique_id = f"{serial}_{self._key}"
         self._attr_translation_key = self._key
         self._attr_device_info = DeviceInfo(
@@ -186,7 +205,14 @@ class _RatioNumberBase(CoordinatorEntity[RatioCoordinator], NumberEntity):
         ``coordinator.data`` exists, and the coordinator gathers chargers and
         their settings in the same refresh, so an entity's first state already
         has its bounds.
+
+        A charger that locks the setting says so with an explicit
+        ``isChangeAllowed: false``; a missing key is no such statement, the
+        same rule the select entities follow.
         """
+        lim = self._limit()
+        if lim is not None and lim.raw.get("isChangeAllowed") is False:
+            return False
         return super().available and self._bounds() is not None
 
     @property
@@ -277,15 +303,19 @@ class _RatioNumberBase(CoordinatorEntity[RatioCoordinator], NumberEntity):
             )
         return as_int
 
+    def _pending_expired(self) -> bool:
+        return monotonic() - self._pending_since >= WRITE_PENDING_SECONDS
+
     def _is_noop(self, validated: int) -> bool:
         """Whether ``validated`` is already the value this entity holds.
 
         Two sources, in this order:
 
-        * A **pending target** — the value of the last successful PUT that no
-          coordinator update has yet superseded. While one exists the cache is
-          known-stale and must not be consulted at all: with a cache of 16 and
-          a pending 20, a request for 16 is a real change, not a no-op.
+        * A **pending target** — the value of the last PUT that the cloud has
+          not yet confirmed. While one exists the cache is known-stale and must
+          not be consulted at all: with a cache of 16 and a pending 20, a
+          request for 16 is a real change, not a no-op. Only a repeat of a
+          target the cloud accepted, within the time limit, is suppressed.
         * The **cached value**. Only a finite number can be compared
           (``aioratio`` parses the value with a bare ``float()`` and
           ``_bounds()`` checks the finiteness of the limits, not the value, so
@@ -297,27 +327,62 @@ class _RatioNumberBase(CoordinatorEntity[RatioCoordinator], NumberEntity):
         needless PUT is far cheaper than the failure mode of a swallowed one.
         """
         if self._pending_target is not None:
-            return self._pending_target == validated
+            return (
+                self._pending_accepted
+                and not self._pending_expired()
+                and self._pending_target == validated
+            )
         current = self.native_value
         if current is None or not math.isfinite(current):
             return False
         return current == validated
 
+    def _mark_pending(self, target: int) -> None:
+        """Record ``target`` as written; called before the PUT is sent."""
+        if self._pending_target is None:
+            current = self.native_value
+            self._superseded = set() if current is None else {current}
+        elif self._pending_target != target:
+            self._superseded.add(self._pending_target)
+        self._last_settings = self._settings()
+        self._pending_target = target
+        self._pending_accepted = False
+        self._pending_since = monotonic()
+
+    def _pending_settled(self) -> bool:
+        """Whether the settings just read supersede the pending target.
+
+        Reporting the target confirms it, unless the entity held or requested
+        that value before (16 -> 20 -> 16): then an old value looks the same,
+        and only the time limit tells them apart. The limit also releases a
+        write that never landed, so that it is retried.
+        """
+        if self._pending_expired():
+            return True
+        return (
+            self._pending_accepted
+            and self._pending_target not in self._superseded
+            and self.native_value == self._pending_target
+        )
+
     @callback
     def _handle_coordinator_update(self) -> None:
-        """Drop the pending target, then write state as usual.
+        """Drop a settled pending target, then write state as usual.
 
-        Cleared on the *next* update rather than on reconciliation with the
-        reported value: that bounds suppression to at most one refresh cycle
-        and fails toward sending, so a write that never landed server-side is
-        retried instead of being suppressed forever by a target that will
-        never arrive.
-
-        Skipped while ``coordinator.last_update_stale`` is True (issue #88): a
-        graced cycle carries no fresh cloud read, so clearing here would drop
-        the guard before a real update ever arrives.
+        Skipped when the update carries no fresh read of these settings:
+        ``coordinator.last_update_stale`` marks a graced cycle (issue #88), and
+        an unchanged document object means its own fetch failed and the previous
+        one was carried forward.
         """
-        if not self.coordinator.last_update_stale:
+        settings = self._settings()
+        fresh = settings is not self._last_settings
+        self._last_settings = settings
+        if (
+            self._pending_target is not None
+            and fresh
+            and not self.coordinator.last_update_stale
+            and self._pending_settled()
+        ):
             self._pending_target = None
         super()._handle_coordinator_update()
 
@@ -326,15 +391,19 @@ class _RatioNumberBase(CoordinatorEntity[RatioCoordinator], NumberEntity):
         # Strictly after ``_validate``: an out-of-range or non-integral
         # request must still be *reported* as invalid, never silently
         # swallowed because it happened to match the cache.
-        if self._is_noop(validated):
-            return
-        if self._settings_parent == "solar":
-            await self._set_solar(validated)
-        else:
-            await self._set_user(validated)
-        # Only a successful PUT arms suppression; a raised error leaves the
-        # entity free to retry.
-        self._pending_target = validated
+        async with self._write_lock:
+            if self._is_noop(validated):
+                return
+            self._mark_pending(validated)
+            try:
+                if self._settings_parent == "solar":
+                    await self._set_solar(validated)
+                else:
+                    await self._set_user(validated)
+                self._pending_accepted = True
+            finally:
+                # A slow or timed-out PUT may have landed only just now.
+                self._pending_since = monotonic()
 
     async def _set_solar(self, value: int) -> None:
         """PUT only the key this entity owns.

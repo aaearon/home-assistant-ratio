@@ -8,16 +8,17 @@ from typing import Any
 DOMAIN = "ratio"
 DEFAULT_SCAN_INTERVAL = 60  # seconds
 
-POST_WRITE_SETTLE_SECONDS = 10
+POST_WRITE_SETTLE_SECONDS = 20
 """Delay before a command's confirming refresh, in seconds.
 
-The Ratio cloud takes ~3-6 s to make a PUT visible to a subsequent GET, and it
-applies its own server-side cascades (lowering ``maximumChargingCurrent``
-tightens the ``upperLimit`` the charger derives for
-``smartSolarStartingCurrent`` and clamps that value into it). A refresh issued
-the instant the PUT returns therefore reads pre-write values, which then stand
-until the next ``DEFAULT_SCAN_INTERVAL`` poll. Waiting past the propagation
-window costs ~10 s of feedback latency and buys correct data.
+The Ratio cloud takes 5-17 s, typically ~14 s, to make a PUT visible to a
+subsequent GET (measured in issue #80), and it applies its own server-side
+cascades (lowering ``maximumChargingCurrent`` tightens the ``upperLimit`` the
+charger derives for ``smartSolarStartingCurrent`` and clamps that value into
+it). A refresh issued the instant the PUT returns therefore reads pre-write
+values, which then stand until the next ``DEFAULT_SCAN_INTERVAL`` poll. Waiting
+past the propagation window costs ~20 s of feedback latency and buys correct
+data.
 """
 
 CONF_EMAIL = "email"

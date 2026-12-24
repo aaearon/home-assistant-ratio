@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from aioratio.models import ChargerOverview, UserSettings, Vehicle
 from aioratio.models.settings import ChargeModeSettings, EnumValue
+from homeassistant.core import HomeAssistant
 
 from custom_components.ratio.coordinator import RatioData
 from custom_components.ratio.select import (
@@ -34,7 +35,17 @@ def _make_coordinator(
     async def _set_preferred(serial: str, vehicle_id: str) -> None:
         coord.preferred_vehicle[serial] = vehicle_id
 
+    async def _clear_preferred(serial: str) -> None:
+        coord.preferred_vehicle.pop(serial, None)
+
+    def _start_vehicle_id(serial: str) -> str | None:
+        preferred = coord.preferred_vehicle.get(serial)
+        known = {v.vehicle_id for v in coord.data.vehicles}
+        return preferred if preferred in known else None
+
     coord.async_set_preferred_vehicle = AsyncMock(side_effect=_set_preferred)
+    coord.async_clear_preferred_vehicle = AsyncMock(side_effect=_clear_preferred)
+    coord.start_vehicle_id = MagicMock(side_effect=_start_vehicle_id)
     return coord
 
 
@@ -53,8 +64,8 @@ def test_duplicate_vehicle_names_produce_unique_options() -> None:
     entity = RatioActiveVehicleSelect(coord, client, "SN001")
 
     opts = entity.options
-    assert len(opts) == 2
-    assert len(set(opts)) == 2  # all unique
+    assert len(opts) == 3  # "None" plus both vehicles
+    assert len(set(opts)) == 3  # all unique
     assert "My Car (v1)" in opts
     assert "My Car (v2)" in opts
 
@@ -71,7 +82,7 @@ def test_unique_vehicle_names_not_disambiguated() -> None:
     entity = RatioActiveVehicleSelect(coord, client, "SN001")
 
     opts = entity.options
-    assert opts == ["Tesla", "BMW"]
+    assert opts == ["None", "Tesla", "BMW"]
 
 
 # ---- ChargeModeSelect unit tests ----
@@ -182,6 +193,7 @@ def test_active_vehicle_current_option_none_when_no_data() -> None:
     coord = MagicMock()
     coord.data = None
     coord.preferred_vehicle = {}
+    coord.start_vehicle_id.return_value = None
     client = MagicMock()
 
     entity = RatioActiveVehicleSelect(coord, client, SERIAL)
@@ -203,6 +215,100 @@ async def test_active_vehicle_select_unknown_option_logs_warning() -> None:
     # This should not raise, just log
     await entity.async_select_option("NonExistent")
     assert SERIAL not in coord.preferred_vehicle
+
+
+# ---- ActiveVehicleSelect "None" option ----
+
+
+def _vehicle_entity(
+    vehicles: list[Vehicle], session_vehicle: str | None = None
+) -> tuple[RatioActiveVehicleSelect, MagicMock]:
+    coord = _make_coordinator(vehicles=vehicles)
+    overview: dict = {"serialNumber": SERIAL}
+    if session_vehicle is not None:
+        overview["chargeSessionStatus"] = {"vehicleId": session_vehicle}
+    coord.data.chargers = {SERIAL: ChargerOverview.from_dict(overview)}
+    entity = RatioActiveVehicleSelect(coord, MagicMock(), SERIAL)
+    entity.async_write_ha_state = MagicMock()
+    return entity, coord
+
+
+_TESLA = Vehicle(vehicle_id="v1", vehicle_name="Tesla")
+
+
+def test_none_is_current_when_nothing_is_preferred() -> None:
+    entity, _ = _vehicle_entity([_TESLA])
+    assert entity.current_option == "None"
+
+
+def test_session_vehicle_is_current_when_nothing_is_preferred() -> None:
+    entity, _ = _vehicle_entity([_TESLA], session_vehicle="v1")
+    assert entity.current_option == "Tesla"
+
+
+def test_a_deleted_preference_is_not_presented_as_active() -> None:
+    entity, coord = _vehicle_entity([_TESLA])
+    coord.preferred_vehicle[SERIAL] = "deleted"
+    assert entity.current_option == "None"
+
+
+@pytest.mark.asyncio
+async def test_selecting_none_clears_the_preference() -> None:
+    entity, coord = _vehicle_entity([_TESLA])
+    coord.preferred_vehicle[SERIAL] = "deleted"
+
+    await entity.async_select_option("None")
+
+    coord.async_clear_preferred_vehicle.assert_awaited_once_with(SERIAL)
+    coord.async_set_preferred_vehicle.assert_not_awaited()
+    entity.async_write_ha_state.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_a_vehicle_named_none_stays_selectable() -> None:
+    entity, coord = _vehicle_entity([Vehicle(vehicle_id="v9", vehicle_name="None")])
+    assert entity.options == ["None", "None (v9)"]
+
+    await entity.async_select_option("None (v9)")
+
+    coord.async_set_preferred_vehicle.assert_awaited_once_with(SERIAL, "v9")
+    coord.async_clear_preferred_vehicle.assert_not_awaited()
+    assert entity.current_option == "None (v9)"
+
+
+@pytest.mark.asyncio
+async def test_clearing_a_deleted_vehicle_through_the_service(
+    hass: HomeAssistant, setup_integration, mock_ratio_client: MagicMock
+) -> None:
+    coordinator = setup_integration.runtime_data.coordinator
+    client = mock_ratio_client.return_value
+    client.chargers_overview.return_value = [
+        ChargerOverview.from_dict({"serialNumber": SERIAL})
+    ]
+    client.vehicles.return_value = [_TESLA]
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    entity_id = f"select.ratio_{SERIAL.lower()}_active_vehicle"
+
+    async def _select(option: str) -> str:
+        await hass.services.async_call(
+            "select",
+            "select_option",
+            {"entity_id": entity_id, "option": option},
+            blocking=True,
+        )
+        return hass.states.get(entity_id).state
+
+    assert hass.states.get(entity_id).state == "None"
+    assert await _select("Tesla") == "Tesla"
+
+    client.vehicles.return_value = []
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == "None"
+
+    assert await _select("None") == "None"
+    assert coordinator.preferred_vehicle == {}
 
 
 # ---- Charge mode isChangeAllowed gating ----

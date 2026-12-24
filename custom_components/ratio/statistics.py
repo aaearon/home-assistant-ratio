@@ -13,6 +13,7 @@ HA 2025.11+: ``mean_type`` was added to the metadata in 2025.4 and
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import Iterable
@@ -20,7 +21,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, NamedTuple
 
 from aioratio.models.history import Session
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.util import dt as dt_util
 
 if TYPE_CHECKING:
@@ -32,6 +33,9 @@ if TYPE_CHECKING:
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
+
+RECORDER_SYNC_TIMEOUT = 60
+"""Seconds to wait for queued recorder writes; it does not write during startup."""
 
 
 def _slugify_serial(serial: str) -> str:
@@ -87,6 +91,18 @@ def build_metadata(serial: str) -> StatisticMetaData:
     }
 
 
+def _hourly_energy(sessions: Iterable[Session]) -> dict[int, float]:
+    """Sum the energy of ``sessions`` per begin hour (epoch seconds)."""
+    hourly: dict[int, float] = {}
+    for s in sessions:
+        if s.begin is None or not s.begin.time:
+            _LOGGER.debug("skipping session %s without begin time", s.session_id)
+            continue
+        hour = floor_hour_ts(int(s.begin.time))
+        hourly[hour] = hourly.get(hour, 0.0) + float(s.total_charging_energy or 0)
+    return hourly
+
+
 def build_statistics(
     sessions: Iterable[Session],
     starting_total: float,
@@ -98,20 +114,14 @@ def build_statistics(
     """
     # Aggregate sessions per hour — the recorder expects at most one row per
     # start interval per statistic_id.
-    hourly: dict[datetime, float] = {}
-    for s in sessions:
-        if s.begin is None or not s.begin.time:
-            _LOGGER.debug("skipping session %s without begin time", s.session_id)
-            continue
-        hour = _floor_hour(int(s.begin.time))
-        hourly[hour] = hourly.get(hour, 0.0) + float(s.total_charging_energy or 0)
+    hourly = _hourly_energy(sessions)
 
     stats: list[StatisticData] = []
     running = float(starting_total)
     for hour in sorted(hourly):
         energy = hourly[hour]
         running += energy
-        stats.append({"start": hour, "state": energy, "sum": running})
+        stats.append({"start": _floor_hour(hour), "state": energy, "sum": running})
     return stats, running
 
 
@@ -144,6 +154,120 @@ async def async_import_sessions(
         new_total,
     )
     return new_total
+
+
+class HourRow(NamedTuple):
+    """One hourly row of a charger's external statistic series, in Wh."""
+
+    start_ts: int
+    """Epoch seconds of the hour start."""
+
+    state: float
+    """Energy of that hour."""
+
+    total: float
+    """Cumulative ``sum``."""
+
+
+def merge_rows(
+    rows: list[HourRow],
+    new: Iterable[Session],
+    known: Iterable[Session],
+    last_hour_ts: int,
+    starting_total: float,
+) -> list[HourRow]:
+    """Merge ``new`` into ``rows`` and return every row from its first hour on.
+
+    ``rows`` is the whole series, ascending. ``known`` are sessions imported
+    earlier; they restore hours whose rows the recorder lost. ``last_hour_ts``
+    is the last hour the store knows it wrote, and ``starting_total`` the total
+    that includes ``known`` but not ``new``.
+    """
+    added = _hourly_energy(new)
+    first = min(added)
+    energy = {row.start_ts: row.state for row in rows if row.start_ts >= first}
+    lost = {
+        hour: wh
+        for hour, wh in _hourly_energy(known).items()
+        if first <= hour <= last_hour_ts and hour not in energy
+    }
+
+    before = [row for row in rows if row.start_ts < first]
+    if before:
+        total = before[-1].total
+    elif rows:
+        # Keep whatever offset the series starts with.
+        total = rows[0].total - rows[0].state
+        total -= sum(wh for hour, wh in lost.items() if hour < rows[0].start_ts)
+    else:
+        total = starting_total - sum(lost.values())
+    total = max(total, 0.0)
+
+    energy |= lost
+    for hour, wh in added.items():
+        # A row past the last known hour was written just before a crash lost
+        # the bookkeeping, so its sessions are in ``new`` again: replace it.
+        energy[hour] = wh + (energy.get(hour, 0.0) if hour <= last_hour_ts else 0.0)
+
+    merged: list[HourRow] = []
+    for hour in sorted(energy):
+        total += energy[hour]
+        merged.append(HourRow(hour, energy[hour], total))
+    return merged
+
+
+async def async_recorder_synced(hass: HomeAssistant) -> bool:
+    """Wait for queued recorder writes; False if that takes too long."""
+    from homeassistant.helpers.recorder import get_instance
+
+    try:
+        async with asyncio.timeout(RECORDER_SYNC_TIMEOUT):
+            await get_instance(hass).async_block_till_done()
+    except TimeoutError:
+        return False
+    return True
+
+
+async def async_get_rows(hass: HomeAssistant, serial: str) -> list[HourRow]:
+    """Return the whole hourly series of a charger, ascending."""
+    from homeassistant.components.recorder.statistics import statistics_during_period
+    from homeassistant.helpers.recorder import get_instance
+
+    statistic_id = statistic_id_for(serial)
+    # The explicit unit is this function's ``convert_units=False``: without it
+    # the rows could come back in the user's display unit.
+    result = await get_instance(hass).async_add_executor_job(
+        statistics_during_period,
+        hass,
+        dt_util.utc_from_timestamp(0),
+        None,
+        {statistic_id},
+        "hour",
+        {"energy": "Wh"},
+        {"state", "sum"},
+    )
+    return [
+        HourRow(int(row["start"]), float(row.get("state") or 0.0), float(total))
+        for row in result.get(statistic_id, [])
+        if (total := row.get("sum")) is not None
+    ]
+
+
+@callback
+def async_submit_rows(hass: HomeAssistant, serial: str, rows: list[HourRow]) -> None:
+    """Queue ``rows`` as they are; submitting the same rows again is harmless."""
+    from homeassistant.components.recorder.statistics import (
+        async_add_external_statistics,
+    )
+
+    async_add_external_statistics(
+        hass,
+        build_metadata(serial),
+        [
+            {"start": _floor_hour(row.start_ts), "state": row.state, "sum": row.total}
+            for row in rows
+        ],
+    )
 
 
 class LastStatistic(NamedTuple):
@@ -206,13 +330,18 @@ async def async_get_last_statistic(
 
 # Re-export dt_util for tests.
 __all__ = [
+    "HourRow",
     "LastStatistic",
     "async_get_last_statistic",
     "async_get_last_sum",
+    "async_get_rows",
     "async_import_sessions",
+    "async_recorder_synced",
+    "async_submit_rows",
     "build_metadata",
     "build_statistics",
     "floor_hour_ts",
+    "merge_rows",
     "statistic_id_for",
     "dt_util",
 ]

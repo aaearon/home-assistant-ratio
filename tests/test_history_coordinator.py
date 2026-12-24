@@ -1413,3 +1413,65 @@ async def test_history_auth_error_not_retried_not_graced(hass: HomeAssistant) ->
 
     assert client.session_history.await_count == 1
     mock_sleep.assert_not_awaited()
+
+
+async def test_history_backoff_doubles_caps_and_resets(hass: HomeAssistant) -> None:
+    from aioratio.exceptions import RatioApiError, RatioRateLimitError
+
+    client = MagicMock()
+    coord = RatioHistoryCoordinator(
+        hass, client, _make_entry(hass), _make_main_coordinator(["S1"])
+    )
+
+    async def _poll(**kwargs: Any) -> float:
+        client.session_history = AsyncMock(**kwargs)
+        with _patch_import():
+            await coord.async_refresh()
+        assert coord.update_interval is not None
+        return coord.update_interval.total_seconds()
+
+    limited = {"side_effect": RatioRateLimitError("429")}
+    empty = {"return_value": SessionHistoryPage(sessions=[], next_token=None)}
+    assert [await _poll(**limited) for _ in range(5)] == [600, 1200, 2400, 3600, 3600]
+    assert coord.last_update_success is False
+    assert await _poll(**empty) == 300
+    assert coord.last_update_success is True
+    assert await _poll(**limited) == 600
+    assert await _poll(side_effect=RatioApiError("nope", status=404)) == 300
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_sessions_survive_a_charger_missing_for_some_polls(
+    hass: HomeAssistant, restart: bool
+) -> None:
+    """The overview can be empty or partial for a poll."""
+    entry = _make_entry(hass)
+    client = MagicMock()
+    client.session_history = AsyncMock(
+        side_effect=lambda **kwargs: SessionHistoryPage(
+            sessions=[
+                _session(
+                    f"id-{kwargs['serial_number']}",
+                    kwargs["serial_number"],
+                    1_700_000_000,
+                )
+            ]
+        )
+    )
+    main = _make_main_coordinator(["A", "B"])
+    coord = RatioHistoryCoordinator(hass, client, entry, main)
+    with _patch_import():
+        await coord.async_refresh()
+        for serials in ([], ["A"], []):
+            main.data = _make_main_coordinator(serials).data
+            await coord.async_refresh()
+        if restart:
+            coord = RatioHistoryCoordinator(hass, client, entry, main)
+            await coord.async_refresh()
+        main.data = _make_main_coordinator(["A", "B"]).data
+        await coord.async_refresh()
+
+    for serial in ("A", "B"):
+        last = _last_session(coord, serial)
+        assert last is not None
+        assert last.session_id == f"id-{serial}"

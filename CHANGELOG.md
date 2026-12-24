@@ -4,6 +4,30 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Behaviour change: an empty device list is now an error** for `ratio.start_charge`, `ratio.stop_charge` and `ratio.set_schedule`, instead of doing nothing.
+- **Behaviour change: those three actions show a Ratio device picker** in the UI. Entities and areas, which were always rejected, are no longer offered. Existing `device_id` under `target:` or `data:` keeps working.
+- **Behaviour change: `select.active_vehicle` has a `None` option** that clears the preference, and shows it instead of `unknown` when nothing is preferred and no session vehicle is reported.
+- **Behaviour change: a number the charger locks (`isChangeAllowed: false`) is now unavailable.**
+- **Behaviour change: writes are confirmed after 20 s instead of 10 s.** The cloud can take up to 17 s to show a write.
+- **Behaviour change: times without an offset in `ratio.import_session_history` use Home Assistant's time zone**, not the time zone of the host process.
+
+### Fixed
+
+- **A stop right after a start, or a start right after a stop, is no longer dropped** by the charging switch, and a start just after plugging in is no longer refused on old data. A start or stop repeated within 60 s is sent again, and simultaneous calls are sent in order.
+- **A number write is no longer swallowed** when changing a value back before the cloud has caught up (for example 16 → 20 → 16 A).
+- **Energy statistics stay consistent when the cloud publishes a session late.** The cumulative `sum` could go backwards, and a second session in an hour could overwrite the first; later rows are now recalculated. This does not repair rows already recorded.
+- **A rate limit (429) no longer makes every entity unavailable** when only settings, vehicle or diagnostics requests are limited, and polling now backs off (up to 15 minutes, 60 minutes for session history).
+- **A rejected request to one secondary endpoint no longer makes every entity unavailable**, and a command rejected for authentication reports a normal error. The same applies to the vehicle and history import actions.
+- **The preferred vehicle is no longer lost after an empty or partial charger list**; a charger is forgotten only after 10 polls without it, and its last sessions survive a short absence.
+- **A vehicle deleted in the Ratio app is no longer sent with a start.**
+- **Unloading or removing one account no longer removes the `ratio.*` actions** for the other accounts.
+- **Bluetooth sensors recover from an unexpected reading** instead of stopping until a reload, and a charger that keeps dropping the link is retried with a growing delay (up to 60 s).
+- **A failed first session-history poll is logged, or starts re-authentication,** instead of leaving an unhandled task error.
+- **Re-authentication, reconfiguration and enabling Bluetooth reload the integration once**, not twice.
+- **Diagnostics downloads redact vehicle names and IDs and the OCPP operator name.**
+
 ## [0.16.2] — 2026-09-20
 
 ### Fixed

@@ -411,3 +411,38 @@ async def test_options_flow_rejects_out_of_range_period(
     # Options were not mutated: no CONF_BLE_POLL_PERIODS key persisted.
     assert CONF_BLE_POLL_PERIODS not in entry.options
     assert entry.options == original_options
+
+
+@pytest.mark.asyncio
+async def test_bluetooth_confirm_reloads_loaded_entry_once(
+    hass: HomeAssistant, mock_ratio_client: MagicMock
+) -> None:
+    """The entry's update listener already reloads on an options change."""
+    from aioratio.models import ChargerOverview
+
+    serial = "P12345678901234"
+    mock_ratio_client.return_value.chargers_overview.return_value = [
+        ChargerOverview.from_dict({"serialNumber": serial})
+    ]
+    entry = _make_cloud_entry(hass, serial=None)
+    with patch("custom_components.ratio.RatioBleCoordinator") as ble_cls:
+        # The BLE platform builds entities from these once BLE is enabled.
+        ble_cls.return_value.serial = serial
+        ble_cls.return_value.data = None
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        mock_ratio_client.reset_mock()
+
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_BLUETOOTH},
+            data=_make_service_info(f"RATIO_{serial}"),
+        )
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], user_input={}
+        )
+        await hass.async_block_till_done()
+
+        assert _r(result)["reason"] == "ble_configured"
+        assert mock_ratio_client.call_count == 1
+        await hass.config_entries.async_unload(entry.entry_id)

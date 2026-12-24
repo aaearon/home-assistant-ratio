@@ -84,6 +84,19 @@ class RatioConfigFlow(ConfigFlow, domain=DOMAIN):
         """Return the options flow handler."""
         return RatioOptionsFlow()
 
+    @callback
+    def _async_update_and_reload(self, entry: ConfigEntry, **changes: Any) -> None:
+        """Update ``entry`` and make sure it reloads exactly once.
+
+        A change fires the entry's update listener, which reloads. Without a
+        change, or without a listener (setup never completed), nothing would.
+        """
+        # Read first: the listener's reload can drop it during the update.
+        has_listener = bool(entry.update_listeners)
+        changed = self.hass.config_entries.async_update_entry(entry, **changes)
+        if not (changed and has_listener):
+            self.hass.config_entries.async_schedule_reload(entry.entry_id)
+
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -151,11 +164,10 @@ class RatioConfigFlow(ConfigFlow, domain=DOMAIN):
                 _LOGGER.exception("Unexpected error during reauth")
                 errors["base"] = "unknown"
             else:
-                self.hass.config_entries.async_update_entry(
+                self._async_update_and_reload(
                     self._reauth_entry,
                     data={**self._reauth_entry.data, CONF_PASSWORD: password},
                 )
-                await self.hass.config_entries.async_reload(self._reauth_entry.entry_id)
                 return self.async_abort(reason="reauth_successful")
 
         return self.async_show_form(
@@ -227,16 +239,13 @@ class RatioConfigFlow(ConfigFlow, domain=DOMAIN):
                 **entry.options.get(CONF_BLE_ADDRESSES, {}),
                 self._ble_serial: self._ble_address,
             }
-            self.hass.config_entries.async_update_entry(
+            self._async_update_and_reload(
                 entry,
                 options={
                     **entry.options,
                     CONF_BLE_ENABLED_SERIALS: existing,
                     CONF_BLE_ADDRESSES: updated_addresses,
                 },
-            )
-            self.hass.async_create_task(
-                self.hass.config_entries.async_reload(self._cloud_entry_id)
             )
             return self.async_abort(
                 reason="ble_configured",
@@ -273,10 +282,13 @@ class RatioConfigFlow(ConfigFlow, domain=DOMAIN):
                 _LOGGER.exception("Unexpected error during reconfigure")
                 errors["base"] = "unknown"
             else:
-                return self.async_update_reload_and_abort(
+                # Not ``async_update_reload_and_abort``: it double-reloads
+                # alongside an update listener.
+                self._async_update_and_reload(
                     self._get_reconfigure_entry(),
                     data={CONF_EMAIL: email, CONF_PASSWORD: password},
                 )
+                return self.async_abort(reason="reconfigure_successful")
 
         reconfigure_entry = self._get_reconfigure_entry()
         return self.async_show_form(

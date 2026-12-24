@@ -13,6 +13,7 @@ from __future__ import annotations
 # break tests. Official HA core integrations (fyta, reolink, snoo, etc.) use
 # the same dynamic-property pattern. The variance error is structurally
 # unavoidable from this side of the HA boundary.
+import asyncio
 from typing import Any
 
 from aioratio import RatioClient
@@ -54,7 +55,7 @@ async def async_setup_entry(
         if not new:
             return
         entities: list[SwitchEntity] = [
-            RatioChargingSwitch(coordinator, client, serial) for serial in new
+            RatioChargingSwitch(coordinator, serial) for serial in new
         ]
         entities.extend(
             RatioOcppEnabledSwitch(coordinator, client, serial) for serial in new
@@ -76,12 +77,12 @@ class RatioChargingSwitch(CoordinatorEntity[RatioCoordinator], SwitchEntity):
     def __init__(
         self,
         coordinator: RatioCoordinator,
-        client: RatioClient,
         serial: str,
     ) -> None:
         super().__init__(coordinator)
-        self._client = client
         self._serial = serial
+        # HA does not serialise service calls that target a single entity.
+        self._command_lock = asyncio.Lock()
         self._attr_unique_id = f"{serial}_charging_switch"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, serial)},
@@ -122,39 +123,64 @@ class RatioChargingSwitch(CoordinatorEntity[RatioCoordinator], SwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Start a charge session."""
-        if self.is_on is True:
-            return
-        status = self._charger_status()
-        if status is not None and not status.is_charge_start_allowed:
-            ind = status.indicators
-            state = ind.charging_state if ind is not None else "unknown"
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="charge_start_not_allowed",
-                translation_placeholders={"state": str(state)},
-            )
-        call_kwargs: dict[str, Any] = {}
-        preferred = self.coordinator.preferred_vehicle.get(self._serial)
-        if preferred is not None:
-            call_kwargs["vehicle_id"] = preferred
-        await self.coordinator.request_command(
-            self._client.start_charge, self._serial, **call_kwargs
-        )
+        async with self._command_lock:
+            if await self._should_send(start=True):
+                await self.coordinator.async_charge_command(
+                    self._serial,
+                    start=True,
+                    vehicle_id=self.coordinator.start_vehicle_id(self._serial),
+                )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Stop the active charge session."""
-        if self.is_on is False:
-            return
+        async with self._command_lock:
+            if await self._should_send(start=False):
+                await self.coordinator.async_charge_command(self._serial, start=False)
+
+    async def _should_send(self, *, start: bool) -> bool:
+        """Whether to send; raises if the charger does not allow the command.
+
+        A skip or a refusal must rest on a read made for this call: the cached
+        state can be a poll old, and right after a charge command the cloud
+        itself still reports the previous state. Anything unverifiable is sent,
+        because a needless request is far cheaper than a dropped stop.
+        """
+        coordinator = self.coordinator
+        if coordinator.charge_command_pending(self._serial):
+            return True
+        if self.is_on is not start and self._is_allowed(start=start):
+            return True
+        await coordinator.async_refresh()
+        # A command sent elsewhere (``ratio.start_charge``) during the read
+        # makes its result untrustworthy too.
+        if (
+            not coordinator.last_update_success
+            or coordinator.last_update_stale
+            or coordinator.charge_command_pending(self._serial)
+        ):
+            return True
+        if self.is_on is start:
+            return False
+        if self._is_allowed(start=start):
+            return True
+        ind = self._charger_status().indicators
+        state = ind.charging_state if ind is not None else "unknown"
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key=(
+                "charge_start_not_allowed" if start else "charge_stop_not_allowed"
+            ),
+            translation_placeholders={"state": str(state)},
+        )
+
+    def _is_allowed(self, *, start: bool) -> bool:
+        """Whether the cached status permits the command; unknown permits it."""
         status = self._charger_status()
-        if status is not None and not status.is_charge_stop_allowed:
-            ind = status.indicators
-            state = ind.charging_state if ind is not None else "unknown"
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="charge_stop_not_allowed",
-                translation_placeholders={"state": str(state)},
-            )
-        await self.coordinator.request_command(self._client.stop_charge, self._serial)
+        if status is None:
+            return True
+        return bool(
+            status.is_charge_start_allowed if start else status.is_charge_stop_allowed
+        )
 
     def _charger_status(self) -> Any:
         ov = self._overview

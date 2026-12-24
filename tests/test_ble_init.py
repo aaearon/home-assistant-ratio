@@ -34,7 +34,7 @@ def _enter_base_patches(stack: ExitStack, hass: HomeAssistant, client: MagicMock
     """Enter all the base patches needed for async_setup_entry."""
     hist_instance = MagicMock()
     hist_instance.async_load = AsyncMock()
-    hist_instance.async_config_entry_first_refresh = AsyncMock()
+    hist_instance.async_refresh = AsyncMock()
 
     coord_instance = MagicMock()
     coord_instance.async_config_entry_first_refresh = AsyncMock()

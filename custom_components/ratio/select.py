@@ -37,6 +37,9 @@ _LOGGER = logging.getLogger(__name__)
 # the modes returned for live accounts. Update if Ratio adds modes.
 _CHARGE_MODE_FALLBACK = ["Smart", "SmartSolar", "PureSolar"]
 
+# Active-vehicle option that clears the preference.
+_NO_VEHICLE = "None"
+
 
 def _is_writable(opt: CpmsConfig) -> bool:
     """Return True when a CPMS entry can be serialised for a PUT.
@@ -349,7 +352,7 @@ class RatioActiveVehicleSelect(_RatioSelectBase):
         counts = Counter(raw_names.values())
         result: dict[str, str] = {}
         for vid, name in raw_names.items():
-            if counts[name] > 1:
+            if counts[name] > 1 or name == _NO_VEHICLE:
                 result[vid] = f"{name} ({vid})"
             else:
                 result[vid] = name
@@ -363,21 +366,29 @@ class RatioActiveVehicleSelect(_RatioSelectBase):
 
     @property
     def options(self) -> list[str]:  # pyright: ignore[reportIncompatibleVariableOverride]
-        return list(self._display_names().values())
+        return [_NO_VEHICLE, *self._display_names().values()]
 
     @property
     def current_option(self) -> str | None:  # pyright: ignore[reportIncompatibleVariableOverride]
-        preferred = self.coordinator.preferred_vehicle.get(self._serial)
+        # Not the raw preference: one whose vehicle was deleted is never sent.
+        preferred = self.coordinator.start_vehicle_id(self._serial)
         if preferred is not None:
             return self._name_for(preferred)
         if self.coordinator.data is None:
             return None
         ov = self.coordinator.data.chargers.get(self._serial)
-        if ov is None or ov.charge_session_status is None:
+        if ov is None:
             return None
-        return self._name_for(ov.charge_session_status.vehicle_id)
+        session = ov.charge_session_status
+        if session is None or session.vehicle_id is None:
+            return _NO_VEHICLE
+        return self._name_for(session.vehicle_id)
 
     async def async_select_option(self, option: str) -> None:
+        if option == _NO_VEHICLE:
+            await self.coordinator.async_clear_preferred_vehicle(self._serial)
+            self.async_write_ha_state()
+            return
         names = self._display_names()
         for vid, display in names.items():
             if display == option:
