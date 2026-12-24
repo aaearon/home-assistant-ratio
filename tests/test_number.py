@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
+from collections.abc import Generator
 from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -24,6 +26,7 @@ from homeassistant.helpers.event import async_track_state_change_event
 from custom_components.ratio.const import DOMAIN
 from custom_components.ratio.coordinator import RatioData
 from custom_components.ratio.number import (
+    WRITE_PENDING_SECONDS,
     RatioMaximumChargingCurrentNumber,
     RatioMinimumChargingCurrentNumber,
     RatioPureSolarStartingCurrentNumber,
@@ -794,7 +797,7 @@ async def test_post_write_refresh_lands_after_cloud_propagation(
 ) -> None:
     """A write's refresh must read the cloud *after* it has propagated.
 
-    The Ratio cloud takes ~3-6 s to make a PUT visible to a subsequent GET,
+    The Ratio cloud takes 5-17 s to make a PUT visible to a subsequent GET,
     and it cascades ``maximumChargingCurrent`` onto
     ``smartSolarStartingCurrent`` server-side (issue #69). A refresh issued
     the instant the PUT returns therefore reads pre-write values for *both*
@@ -816,7 +819,7 @@ async def test_post_write_refresh_lands_after_cloud_propagation(
     # Modelled wall-clock, in seconds, advanced explicitly by the test.
     clock = {"now": 0.0}
     propagated_at: dict[str, float | None] = {"at": None}
-    _PROPAGATION_S = 6.0
+    _PROPAGATION_S = 17.0
 
     async def _set_user_settings(*_args, **_kwargs) -> None:
         propagated_at["at"] = clock["now"] + _PROPAGATION_S
@@ -877,8 +880,8 @@ async def test_post_write_refresh_lands_after_cloud_propagation(
 
     # Wall-clock moves past the propagation window; the post-write refresh
     # is due at POST_WRITE_SETTLE_SECONDS.
-    clock["now"] += 15.0
-    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=15))
+    clock["now"] += 20.0
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=20))
     await hass.async_block_till_done()
 
     assert hass.states.get(max_current).state == "15.0"
@@ -960,8 +963,8 @@ async def test_writing_a_different_value_still_sends(cls, setter, cached) -> Non
 async def test_two_identical_writes_of_a_new_value_send_one_put() -> None:
     """Issue #66's headline case.
 
-    The cloud takes 3-6 s to make a PUT readable and the confirming refresh
-    waits 10 s, so a controller re-asserting its target faster than that used
+    The cloud takes 5-17 s to make a PUT readable and the confirming refresh
+    waits 20 s, so a controller re-asserting its target faster than that used
     to PUT on every tick while the cache still held the old value. The
     pending target closes that window.
     """
@@ -981,28 +984,240 @@ async def test_two_identical_writes_of_a_new_value_send_one_put() -> None:
     assert coord.request_command.await_count == 1
 
 
-@pytest.mark.asyncio
-async def test_a_coordinator_update_clears_the_pending_target() -> None:
-    """Suppression is bounded to one refresh cycle and fails toward sending.
+@pytest.fixture
+def clock() -> Generator[MagicMock]:
+    """The number platform's monotonic clock, advanced by the test."""
+    with patch("custom_components.ratio.number.monotonic", return_value=1000.0) as mock:
+        yield mock
 
-    A write that never landed server-side must be retried rather than
-    suppressed forever, so the pending target is dropped on the next
-    coordinator update regardless of what that update reported.
-    """
-    coord = _make_coordinator(_solar(), _user())
+
+def _max_current(value: float) -> UserSettings:
+    return UserSettings(maximum_charging_current=_limit(value))
+
+
+def _written(client: MagicMock) -> list[int]:
+    return [
+        call.args[1].to_dict()["maximumChargingCurrent"]
+        for call in client.set_user_settings.await_args_list
+    ]
+
+
+def _number(value: float) -> tuple[RatioMaximumChargingCurrentNumber, MagicMock]:
     client = MagicMock()
     client.set_user_settings = AsyncMock()
-
+    coord = _make_coordinator(None, _max_current(value))
     entity = RatioMaximumChargingCurrentNumber(coord, client, SERIAL)
-    await entity.async_set_native_value(20.0)
-    assert client.set_user_settings.await_count == 1
-
-    # A refresh landed; it still reports the old value (the PUT did not stick).
     entity.async_write_ha_state = MagicMock()
+    return entity, client
+
+
+def _read(entity: RatioMaximumChargingCurrentNumber, value: float) -> None:
+    """A coordinator update carrying a fresh settings document."""
+    entity.coordinator.data.user_settings[SERIAL] = _max_current(value)
     entity._handle_coordinator_update()
 
+
+@pytest.mark.asyncio
+async def test_an_update_with_the_old_value_keeps_the_pending_target(clock) -> None:
+    """16 -> 20 -> 16 with a read in between that the cloud has not caught up on."""
+    entity, client = _number(16.0)
     await entity.async_set_native_value(20.0)
-    assert client.set_user_settings.await_count == 2
+
+    clock.return_value += 11
+    _read(entity, 16.0)
+    assert entity.native_value == 16.0  # no optimistic state (#80)
+
+    await entity.async_set_native_value(20.0)
+    assert _written(client) == [20]
+    await entity.async_set_native_value(16.0)
+    assert _written(client) == [20, 16]
+
+
+@pytest.mark.asyncio
+async def test_reporting_the_target_clears_it(clock) -> None:
+    entity, client = _number(16.0)
+    await entity.async_set_native_value(20.0)
+    _read(entity, 20.0)
+
+    await entity.async_set_native_value(20.0)
+    assert _written(client) == [20]
+
+    # Changed in the app shortly after: the cache is trusted again.
+    _read(entity, 10.0)
+    await entity.async_set_native_value(20.0)
+    assert _written(client) == [20, 20]
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_never_landed_is_retried_after_the_limit(clock) -> None:
+    entity, client = _number(16.0)
+    await entity.async_set_native_value(20.0)
+
+    clock.return_value += WRITE_PENDING_SECONDS - 1
+    _read(entity, 16.0)
+    await entity.async_set_native_value(20.0)
+    assert _written(client) == [20]
+
+    clock.return_value += 1
+    _read(entity, 16.0)
+    await entity.async_set_native_value(16.0)  # the cached value is a no-op again
+    assert _written(client) == [20]
+    await entity.async_set_native_value(20.0)
+    assert _written(client) == [20, 20]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [16.0, 20.0])
+async def test_past_the_limit_without_a_fresh_read_nothing_suppresses(
+    clock, value
+) -> None:
+    """The cache then still predates the write, e.g. while reads are failing."""
+    entity, client = _number(16.0)
+    await entity.async_set_native_value(20.0)
+
+    clock.return_value += WRITE_PENDING_SECONDS
+    # The settings fetch failed, so the coordinator carried the document over.
+    entity._handle_coordinator_update()
+
+    await entity.async_set_native_value(value)
+    assert _written(client) == [20, int(value)]
+
+
+@pytest.mark.asyncio
+async def test_a_leftover_old_value_does_not_confirm_a_reverted_write(clock) -> None:
+    """16 -> 20 -> 16: the first reads of 16 are the original 16.
+
+    Taking one as confirmation would let the intermediate 20 suppress the
+    next request for 20 while the charger is on its way back to 16.
+    """
+    entity, client = _number(16.0)
+    await entity.async_set_native_value(20.0)
+    await entity.async_set_native_value(16.0)
+    _read(entity, 16.0)
+    _read(entity, 20.0)
+
+    await entity.async_set_native_value(20.0)
+    assert _written(client) == [20, 16, 20]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [16.0, 20.0])
+async def test_after_a_failed_write_nothing_suppresses_the_next(clock, value) -> None:
+    """A timed-out PUT may have landed: both 16 and 20 could be the truth."""
+    entity, client = _number(16.0)
+    client.set_user_settings.side_effect = HomeAssistantError("timeout")
+    with pytest.raises(HomeAssistantError):
+        await entity.async_set_native_value(20.0)
+    client.set_user_settings.side_effect = None
+    _read(entity, 16.0)
+
+    await entity.async_set_native_value(value)
+    assert _written(client) == [20, int(value)]
+
+
+@pytest.mark.asyncio
+async def test_a_read_after_the_limit_settles_a_failed_write(clock) -> None:
+    entity, client = _number(16.0)
+    client.set_user_settings.side_effect = HomeAssistantError("timeout")
+    with pytest.raises(HomeAssistantError):
+        await entity.async_set_native_value(20.0)
+    client.set_user_settings.side_effect = None
+
+    clock.return_value += WRITE_PENDING_SECONDS
+    _read(entity, 16.0)
+
+    await entity.async_set_native_value(16.0)
+    assert _written(client) == [20]
+
+
+@pytest.mark.asyncio
+async def test_the_limit_counts_from_the_end_of_a_slow_put(clock) -> None:
+    entity, client = _number(16.0)
+
+    async def _slow(*_args) -> None:
+        clock.return_value += 45
+
+    client.set_user_settings.side_effect = _slow
+    await entity.async_set_native_value(20.0)
+    client.set_user_settings.side_effect = None
+
+    clock.return_value += 30
+    _read(entity, 16.0)
+    await entity.async_set_native_value(16.0)
+    assert _written(client) == [20, 16]
+
+
+@pytest.mark.asyncio
+async def test_service_call_revert_after_an_early_refresh_is_sent(
+    hass: HomeAssistant, setup_integration, mock_ratio_client: MagicMock
+) -> None:
+    """End to end: a real refresh reads 16 before the cloud shows the 20."""
+    coordinator = setup_integration.runtime_data.coordinator
+    client = mock_ratio_client.return_value
+    client.chargers_overview.return_value = [_overview()]
+    client.user_settings.side_effect = lambda _serial: _max_current(16.0)
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    async def _set(value: int) -> None:
+        await hass.services.async_call(
+            "number",
+            "set_value",
+            {"entity_id": _SERVICE_ENTITY_ID, "value": value},
+            blocking=True,
+        )
+
+    await _set(20)
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(_SERVICE_ENTITY_ID).state == "16.0"
+
+    await _set(20)
+    assert _written(client) == [20]
+    await _set(16)
+    assert _written(client) == [20, 16]
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_writes_are_sent_one_at_a_time_in_order(clock) -> None:
+    """HA does not serialise service calls that target a single entity."""
+    entity, client = _number(16.0)
+    events: list[str] = []
+
+    async def _put(_serial, update) -> None:
+        value = update.to_dict()["maximumChargingCurrent"]
+        events.append(f"begin {value}")
+        await asyncio.sleep(0)
+        events.append(f"end {value}")
+
+    client.set_user_settings.side_effect = _put
+
+    await asyncio.gather(
+        *(entity.async_set_native_value(value) for value in (20.0, 20.0, 16.0))
+    )
+
+    assert events == ["begin 20", "end 20", "begin 16", "end 16"]
+
+
+# ---- isChangeAllowed ----
+
+
+@pytest.mark.parametrize(
+    ("raw", "available"),
+    [
+        ({"isChangeAllowed": False}, False),
+        ({"isChangeAllowed": True}, True),
+        ({"isChangeAllowed": None}, True),
+        ({}, True),
+    ],
+)
+def test_only_an_explicit_lock_makes_the_number_unavailable(raw, available) -> None:
+    limit = UpperLowerLimitSetting.from_dict(
+        {"value": 16, "lowerLimit": 6, "upperLimit": 32, **raw}
+    )
+    coord = _make_coordinator(None, UserSettings(maximum_charging_current=limit))
+    entity = RatioMaximumChargingCurrentNumber(coord, MagicMock(), SERIAL)
+    assert entity.available is available
 
 
 @pytest.mark.asyncio
@@ -1028,7 +1243,7 @@ async def test_stale_coordinator_update_does_not_clear_pending_target() -> None:
     assert entity._pending_target == 20
 
     coord.last_update_stale = False
-    entity._handle_coordinator_update()
+    _read(entity, 20.0)
     assert entity._pending_target is None
 
 
@@ -1099,26 +1314,28 @@ async def test_stale_coordinator_refresh_keeps_pending_target_armed(
     )
     client.set_user_settings.assert_awaited_once()
 
-    # Cloud recovers; the next real refresh is not stale and clears the guard.
+    # Cloud recovers and confirms the write; that read clears the guard.
     client.chargers_overview = AsyncMock(return_value=[overview])
+    client.user_settings = AsyncMock(return_value=_max_current(20.0))
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
     assert coordinator.last_update_stale is False
+    assert hass.states.get(_SERVICE_ENTITY_ID).state == "20.0"
 
-    # The guard is gone: an identical write now reaches the client again.
+    # The cache is trusted again: a request for another value is a change.
     await hass.services.async_call(
         "number",
         "set_value",
-        {"entity_id": _SERVICE_ENTITY_ID, "value": 20},
+        {"entity_id": _SERVICE_ENTITY_ID, "value": 16},
         blocking=True,
     )
     assert client.set_user_settings.await_count == 2
 
 
 @pytest.mark.asyncio
-async def test_a_failed_write_leaves_no_pending_target() -> None:
-    """Only a *successful* PUT arms suppression."""
+async def test_a_failed_write_can_be_retried_at_once() -> None:
+    """Only a *successful* PUT suppresses a repeat."""
     coord = _make_coordinator(_solar(), _user())
     client = MagicMock()
     client.set_user_settings = AsyncMock(side_effect=HomeAssistantError("boom"))
@@ -1310,8 +1527,7 @@ async def test_service_call_repeating_a_new_value_writes_once(
 
     client.set_user_settings.assert_awaited_once()
 
-    # The next refresh clears the pending target, so a still-unapplied write
-    # is retried rather than suppressed forever.
+    # A refresh the cloud has not caught up on changes nothing.
     _push(coordinator, _user())
     await hass.async_block_till_done()
 
@@ -1321,4 +1537,4 @@ async def test_service_call_repeating_a_new_value_writes_once(
         {"entity_id": _SERVICE_ENTITY_ID, "value": 20},
         blocking=True,
     )
-    assert client.set_user_settings.await_count == 2
+    client.set_user_settings.assert_awaited_once()

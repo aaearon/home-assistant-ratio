@@ -25,6 +25,7 @@ from homeassistant.components.recorder.statistics import (
 )
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
+from homeassistant.helpers.recorder import get_instance
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.components.recorder.common import (
@@ -543,3 +544,328 @@ async def test_recorder_query_failure_propagates_not_swallowed(
             with pytest.raises(ConfigEntryNotReady) as excinfo:
                 await coord.async_config_entry_first_refresh()
             assert isinstance(excinfo.value.__cause__, RuntimeError)
+
+
+# ---------------------------------------------------------------------------
+# Late sessions: a new session in or before the last written hour
+# ---------------------------------------------------------------------------
+
+
+def _top_of_hour(hours_ago: int) -> int:
+    now = int(dt_util.utcnow().timestamp())
+    return now - now % 3600 - hours_ago * 3600
+
+
+def _seed_rows(hass: HomeAssistant, serial: str, rows: dict[int, float]) -> float:
+    """Queue rows (hour -> energy) and return their total."""
+    total = 0.0
+    stats: list[Any] = []
+    for hour, energy in sorted(rows.items()):
+        total += energy
+        stats.append(
+            {
+                "start": dt_util.utc_from_timestamp(hour),
+                "state": energy,
+                "sum": total,
+            }
+        )
+    async_add_external_statistics(hass, build_metadata(serial), stats)
+    return total
+
+
+async def _read_rows(hass: HomeAssistant, serial: str) -> dict[int, tuple[Any, Any]]:
+    """Return the whole series as hour -> (state, sum), checking the invariant."""
+    await async_wait_recording_done(hass)
+    result = await hass.async_add_executor_job(
+        lambda: statistics_during_period(
+            hass,
+            dt_util.utc_from_timestamp(0),
+            None,
+            {statistic_id_for(serial)},
+            "hour",
+            None,
+            {"sum", "state"},
+        )
+    )
+    rows: list[Any] = result.get(statistic_id_for(serial), [])
+    _assert_sum_matches_state(rows)
+    if rows:
+        assert rows[0]["sum"] == rows[0]["state"]
+    return {int(row["start"]): (row["state"], row["sum"]) for row in rows}
+
+
+class _Cloud:
+    """A coordinator whose cloud answers with whatever sessions are set."""
+
+    def __init__(self, hass: HomeAssistant, serial: str) -> None:
+        self.hass = hass
+        self.serial = serial
+        self.entry = _make_entry(hass, entry_id=f"late_{serial.lower()}")
+        self.sessions: list[Session] = []
+        self.restart()
+
+    def restart(self) -> None:
+        """Start over from what is on disk, as after a crash or a restart."""
+        client = MagicMock()
+        client.session_history = AsyncMock(
+            side_effect=lambda **_: SessionHistoryPage(sessions=list(self.sessions))
+        )
+        self.coord = RatioHistoryCoordinator(
+            self.hass, client, self.entry, _make_main_coordinator([self.serial])
+        )
+
+    async def poll(self, *new: Session) -> None:
+        self.sessions.extend(new)
+        await self.coord.async_refresh()
+        assert self.coord.last_update_success is True
+
+    async def poll_and_crash_before_save(self, *new: Session) -> None:
+        self.sessions.extend(new)
+        with patch.object(self.coord, "_async_save", side_effect=RuntimeError("crash")):
+            await self.coord.async_refresh()
+        assert self.coord.last_update_success is False
+        self.restart()
+
+
+async def test_late_session_rebuilds_the_later_rows(
+    hass: HomeAssistant, async_test_recorder: RecorderInstanceContextManager
+) -> None:
+    async with async_test_recorder(hass):
+        serial = "LATE01"
+        cloud = _Cloud(hass, serial)
+        h5, h4, h3, h2, h1 = (_top_of_hour(h) for h in (5, 4, 3, 2, 1))
+        await cloud.poll(
+            _session("a", serial, h5, 1000),
+            _session("b", serial, h3, 5000),
+            _session("c", serial, h2, 2000),
+        )
+        # One before the last hour, one inside it, and one after it. The rows
+        # just queued may not be committed yet.
+        await cloud.poll(
+            _session("late", serial, h4 + 60, 3000),
+            _session("same", serial, h2 + 900, 500),
+            _session("next", serial, h1, 700),
+        )
+        expected = {
+            h5: (1000, 1000),
+            h4: (3000, 4000),
+            h3: (5000, 9000),
+            h2: (2500, 11500),
+            h1: (700, 12200),
+        }
+        assert await _read_rows(hass, serial) == expected
+        assert cloud.coord._running_total[serial] == 12200
+
+        # Replaying after a restart changes nothing, and appending continues.
+        cloud.restart()
+        await cloud.poll()
+        assert await _read_rows(hass, serial) == expected
+        await cloud.poll(_session("last", serial, _top_of_hour(0), 100))
+        assert (await _read_rows(hass, serial))[_top_of_hour(0)] == (100, 12300)
+
+
+async def test_late_session_before_the_first_row(
+    hass: HomeAssistant, async_test_recorder: RecorderInstanceContextManager
+) -> None:
+    async with async_test_recorder(hass):
+        serial = "LATE02"
+        cloud = _Cloud(hass, serial)
+        h2, h1 = _top_of_hour(2), _top_of_hour(1)
+        await cloud.poll(_session("new", serial, h1, 5000))
+        await cloud.poll(_session("late", serial, h2, 3000))
+        assert await _read_rows(hass, serial) == {h2: (3000, 3000), h1: (5000, 8000)}
+
+
+@pytest.mark.parametrize("submitted", [False, True])
+async def test_crash_during_a_rebuild_does_not_double_count(
+    hass: HomeAssistant,
+    async_test_recorder: RecorderInstanceContextManager,
+    submitted: bool,
+) -> None:
+    """The merged rows are saved with the bookkeeping, before they are written."""
+    async with async_test_recorder(hass):
+        serial = "LATE03"
+        cloud = _Cloud(hass, serial)
+        h2, h1 = _top_of_hour(2), _top_of_hour(1)
+        await cloud.poll(_session("new", serial, h1, 5000))
+        await async_wait_recording_done(hass)
+
+        cloud.sessions.append(_session("late", serial, h2, 3000))
+        # The first sync precedes the read; the second follows the submission.
+        crash = RuntimeError("crash")
+        target, effect = (
+            ("async_recorder_synced", [True, crash])
+            if submitted
+            else ("async_submit_rows", crash)
+        )
+        with patch(f"custom_components.ratio.coordinator.{target}", side_effect=effect):
+            await cloud.coord.async_refresh()
+        assert cloud.coord.last_update_success is False
+        await async_wait_recording_done(hass)
+        cloud.restart()
+        await cloud.poll()
+
+        assert await _read_rows(hass, serial) == {h2: (3000, 3000), h1: (5000, 8000)}
+        assert cloud.coord._running_total[serial] == 8000
+
+
+async def test_crash_after_a_rebuild_but_before_any_save(
+    hass: HomeAssistant, async_test_recorder: RecorderInstanceContextManager
+) -> None:
+    async with async_test_recorder(hass):
+        serial = "LATE04"
+        cloud = _Cloud(hass, serial)
+        h2, h1 = _top_of_hour(2), _top_of_hour(1)
+        await cloud.poll(_session("new", serial, h1, 5000))
+        await cloud.poll_and_crash_before_save(_session("late", serial, h2, 3000))
+        assert await _read_rows(hass, serial) == {h1: (5000, 5000)}
+        await cloud.poll()
+        assert await _read_rows(hass, serial) == {h2: (3000, 3000), h1: (5000, 8000)}
+
+
+async def test_crash_after_an_append_then_a_late_session(
+    hass: HomeAssistant, async_test_recorder: RecorderInstanceContextManager
+) -> None:
+    """The appended row is in the recorder, but its session is new to the store."""
+    async with async_test_recorder(hass):
+        serial = "LATE05"
+        cloud = _Cloud(hass, serial)
+        h3, h2, h1 = (_top_of_hour(h) for h in (3, 2, 1))
+        await cloud.poll(_session("a", serial, h2, 1000))
+        await cloud.poll_and_crash_before_save(_session("b", serial, h1, 5000))
+        await cloud.poll(_session("late", serial, h3, 3000))
+        assert await _read_rows(hass, serial) == {
+            h3: (3000, 3000),
+            h2: (1000, 4000),
+            h1: (5000, 9000),
+        }
+
+
+async def test_late_session_restores_missing_rows(
+    hass: HomeAssistant, async_test_recorder: RecorderInstanceContextManager
+) -> None:
+    """Rows saved as imported but lost before the recorder committed them."""
+    async with async_test_recorder(hass):
+        serial = "LATE06"
+        cloud = _Cloud(hass, serial)
+        h4, h3, h2, h1 = (_top_of_hour(h) for h in (4, 3, 2, 1))
+        await cloud.poll(_session("a", serial, h4, 1000))
+        with patch(
+            "homeassistant.components.recorder.statistics.async_add_external_statistics"
+        ):
+            await cloud.poll(_session("lost", serial, h2, 5000))
+        await cloud.poll(_session("c", serial, h1, 700))
+        await cloud.poll(_session("late", serial, h3, 3000))
+        assert await _read_rows(hass, serial) == {
+            h4: (1000, 1000),
+            h3: (3000, 4000),
+            h2: (5000, 9000),
+            h1: (700, 9700),
+        }
+        assert cloud.coord._running_total[serial] == 9700
+
+
+async def test_late_session_after_the_series_was_cleared(
+    hass: HomeAssistant, async_test_recorder: RecorderInstanceContextManager
+) -> None:
+    async with async_test_recorder(hass):
+        serial = "LATE07"
+        cloud = _Cloud(hass, serial)
+        h2, h1 = _top_of_hour(2), _top_of_hour(1)
+        await cloud.poll(_session("new", serial, h1, 5000))
+        await async_wait_recording_done(hass)
+        get_instance(hass).async_clear_statistics([statistic_id_for(serial)])
+        await cloud.poll(_session("late", serial, h2, 3000))
+        assert await _read_rows(hass, serial) == {h2: (3000, 3000), h1: (5000, 8000)}
+
+
+async def test_late_session_waits_for_a_busy_recorder(
+    hass: HomeAssistant, async_test_recorder: RecorderInstanceContextManager
+) -> None:
+    """Without a trustworthy read the session is left for the next poll."""
+    async with async_test_recorder(hass):
+        serial = "LATE08"
+        cloud = _Cloud(hass, serial)
+        h2, h1 = _top_of_hour(2), _top_of_hour(1)
+        await cloud.poll(_session("new", serial, h1, 5000))
+        late = _session("late", serial, h2, 3000)
+        with patch(
+            "custom_components.ratio.coordinator.async_recorder_synced",
+            return_value=False,
+        ):
+            await cloud.poll(late)
+        assert cloud.coord._seen_ids[serial] == ["new"]
+        with patch(
+            "custom_components.ratio.coordinator.async_get_rows",
+            side_effect=RuntimeError("boom"),
+        ):
+            await cloud.poll()
+        assert cloud.coord._seen_ids[serial] == ["new"]
+        assert await _read_rows(hass, serial) == {h1: (5000, 5000)}
+
+        await cloud.poll()
+        assert await _read_rows(hass, serial) == {h2: (3000, 3000), h1: (5000, 8000)}
+
+
+async def test_late_session_on_a_store_from_an_older_version(
+    hass: HomeAssistant, async_test_recorder: RecorderInstanceContextManager
+) -> None:
+    """Older stores have no last written hour; the surfaced sessions give it."""
+    async with async_test_recorder(hass):
+        serial = "LATE09"
+        cloud = _Cloud(hass, serial)
+        h2, h1 = _top_of_hour(2), _top_of_hour(1)
+        await cloud.poll(_session("new", serial, h1, 5000))
+        stored = await cloud.coord._store.async_load()
+        assert stored is not None
+        del stored["last_written_hour"], stored["pending_rows"]
+        await cloud.coord._store.async_save(stored)
+
+        cloud.restart()
+        await cloud.poll(_session("late", serial, h2, 3000))
+        assert await _read_rows(hass, serial) == {h2: (3000, 3000), h1: (5000, 8000)}
+
+
+async def test_rebuild_reads_raw_wh(
+    hass: HomeAssistant, async_test_recorder: RecorderInstanceContextManager
+) -> None:
+    """A display unit must not leak into the merged rows."""
+    async with async_test_recorder(hass):
+        serial = "LATE10"
+        cloud = _Cloud(hass, serial)
+        h2, h1 = _top_of_hour(2), _top_of_hour(1)
+        await cloud.poll(_session("new", serial, h1, 5000))
+        state = MagicMock(attributes={"unit_of_measurement": "kWh"})
+        with patch(
+            "homeassistant.core.StateMachine.get", autospec=True, return_value=state
+        ):
+            await cloud.poll(_session("late", serial, h2, 3000))
+        assert await _read_rows(hass, serial) == {h2: (3000, 3000), h1: (5000, 8000)}
+
+
+async def test_readd_guard_survives_a_failed_first_fetch(
+    hass: HomeAssistant, async_test_recorder: RecorderInstanceContextManager
+) -> None:
+    """Issue #84: sessions already in the recorder stay dropped on the retry."""
+    from aioratio.exceptions import RatioRateLimitError
+
+    async with async_test_recorder(hass):
+        serial = "LATE11"
+        h2, h1 = _top_of_hour(2), _top_of_hour(1)
+        _seed_rows(hass, serial, {h2: 3000.0, h1: 5000.0})
+        await async_wait_recording_done(hass)
+        cloud = _Cloud(hass, serial)
+        cloud.sessions = [
+            _session("old-1", serial, h2, 3000),
+            _session("old-2", serial, h1, 5000),
+        ]
+        with patch.object(
+            cloud.coord, "_fetch_all_pages", side_effect=RatioRateLimitError("429")
+        ):
+            await cloud.coord.async_refresh()
+        await cloud.poll()
+        assert await _read_rows(hass, serial) == {h2: (3000, 3000), h1: (5000, 8000)}
+
+        # A session that only now turns up in an already written hour is merged.
+        await cloud.poll(_session("late", serial, h1 + 60, 400))
+        assert await _read_rows(hass, serial) == {h2: (3000, 3000), h1: (5400, 8400)}

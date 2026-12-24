@@ -23,7 +23,16 @@ TO_REDACT = {
     "serialNumber",
     "license_plate",
     "licensePlate",
+    # Vehicles — user-chosen names and account-unique IDs
+    "vehicle_id",
+    "vehicleId",
+    "vehicle_name",
+    "vehicleName",
     # OCPP / network — can leak operator identity and network topology
+    "cpms_name",
+    "cpmsName",
+    "central_system",
+    "centralSystem",
     "cpms_url",
     "url",
     "charge_point_identifier",

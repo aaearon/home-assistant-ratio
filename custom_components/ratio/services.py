@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
@@ -11,6 +12,7 @@ from aioratio import BleClient, RatioClient
 from aioratio.ble import parse_advertisement
 from aioratio.exceptions import (
     RatioApiError,
+    RatioAuthError,
     RatioBleConnectionError,
     RatioBleError,
     RatioConnectionError,
@@ -31,6 +33,7 @@ from homeassistant.core import (
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
+from homeassistant.util import dt as dt_util
 from homeassistant.util.json import JsonValueType
 
 from .const import (
@@ -234,6 +237,17 @@ def _resolve_serials(hass: HomeAssistant, call: ServiceCall) -> list[tuple[str, 
     return pairs
 
 
+def _resolve_targets(hass: HomeAssistant, call: ServiceCall) -> list[tuple[str, str]]:
+    """Like ``_resolve_serials``, but refuse a call that addresses no charger."""
+    pairs = _resolve_serials(hass, call)
+    if not pairs:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="no_device_selected",
+        )
+    return pairs
+
+
 def _client_and_coordinator(
     hass: HomeAssistant, entry_id: str
 ) -> tuple[RatioClient, RatioCoordinator]:
@@ -249,19 +263,19 @@ def _client_and_coordinator(
 
 async def _handle_start_charge(hass: HomeAssistant, call: ServiceCall) -> None:
     explicit_vehicle = call.data.get(ATTR_VEHICLE_ID)
-    for entry_id, serial in _resolve_serials(hass, call):
-        client, coordinator = _client_and_coordinator(hass, entry_id)
-        kwargs: dict[str, Any] = {}
-        vehicle_id = explicit_vehicle or coordinator.preferred_vehicle.get(serial)
-        if vehicle_id is not None:
-            kwargs["vehicle_id"] = vehicle_id
-        await coordinator.request_command(client.start_charge, serial, **kwargs)
+    for entry_id, serial in _resolve_targets(hass, call):
+        _, coordinator = _client_and_coordinator(hass, entry_id)
+        await coordinator.async_charge_command(
+            serial,
+            start=True,
+            vehicle_id=explicit_vehicle or coordinator.start_vehicle_id(serial),
+        )
 
 
 async def _handle_stop_charge(hass: HomeAssistant, call: ServiceCall) -> None:
-    for entry_id, serial in _resolve_serials(hass, call):
-        client, coordinator = _client_and_coordinator(hass, entry_id)
-        await coordinator.request_command(client.stop_charge, serial)
+    for entry_id, serial in _resolve_targets(hass, call):
+        _, coordinator = _client_and_coordinator(hass, entry_id)
+        await coordinator.async_charge_command(serial, start=False)
 
 
 def _all_entries(hass: HomeAssistant) -> list[RatioRuntimeData]:
@@ -309,7 +323,7 @@ async def _handle_add_vehicle(
             translation_key="connection_error",
             translation_placeholders={"command": "add_vehicle", "error": str(err)},
         ) from err
-    except RatioApiError as err:
+    except (RatioApiError, RatioAuthError) as err:
         raise HomeAssistantError(
             translation_domain=DOMAIN,
             translation_key="command_failed",
@@ -338,7 +352,7 @@ async def _handle_remove_vehicle(hass: HomeAssistant, call: ServiceCall) -> None
             translation_key="connection_error",
             translation_placeholders={"command": "remove_vehicle", "error": str(err)},
         ) from err
-    except RatioApiError as err:
+    except (RatioApiError, RatioAuthError) as err:
         raise HomeAssistantError(
             translation_domain=DOMAIN,
             translation_key="command_failed",
@@ -352,13 +366,22 @@ async def _handle_remove_vehicle(hass: HomeAssistant, call: ServiceCall) -> None
     await coordinator.async_remove_preferred_vehicle_id(vehicle_id)
 
 
+def _in_ha_timezone(value: datetime) -> datetime:
+    """Read a naive time as Home Assistant's, not the process's, local time."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=dt_util.get_default_time_zone())
+    return value
+
+
 async def _handle_import_session_history(
     hass: HomeAssistant, call: ServiceCall
 ) -> ServiceResponse:
     runtime = _single_entry(hass)
     history = runtime.history_coordinator
-    begin_time = call.data[ATTR_BEGIN_TIME]
+    begin_time = _in_ha_timezone(call.data[ATTR_BEGIN_TIME])
     end_time = call.data.get(ATTR_END_TIME)
+    if end_time is not None:
+        end_time = _in_ha_timezone(end_time)
     try:
         imported = await history.async_import_window(
             begin_time=begin_time, end_time=end_time
@@ -381,7 +404,7 @@ async def _handle_import_session_history(
                 "error": str(err),
             },
         ) from err
-    except RatioApiError as err:
+    except (RatioApiError, RatioAuthError) as err:
         raise HomeAssistantError(
             translation_domain=DOMAIN,
             translation_key="command_failed",
@@ -406,7 +429,7 @@ async def _handle_set_schedule(hass: HomeAssistant, call: ServiceCall) -> None:
     schedule = ChargeScheduleUpdate(
         enabled=call.data[ATTR_ENABLED], schedule_type="WeekSchedule", slots=slots
     )
-    for entry_id, serial in _resolve_serials(hass, call):
+    for entry_id, serial in _resolve_targets(hass, call):
         client, coordinator = _client_and_coordinator(hass, entry_id)
         await coordinator.request_command(client.set_charge_schedule, serial, schedule)
 

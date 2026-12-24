@@ -1,8 +1,15 @@
 start_charge:
   name: Start charge
   description: Start a charge session on the targeted Ratio charger.
-  target:
   fields:
+    device_id:
+      name: Device
+      description: The Ratio charger(s) to act on.
+      required: true
+      selector:
+        device:
+          integration: ratio
+          multiple: true
     vehicle_id:
       name: Vehicle ID
       description: Optional vehicle ID to associate with the session.
@@ -14,7 +21,15 @@ start_charge:
 stop_charge:
   name: Stop charge
   description: Stop the active charge session on the targeted Ratio charger.
-  target:
+  fields:
+    device_id:
+      name: Device
+      description: The Ratio charger(s) to act on.
+      required: true
+      selector:
+        device:
+          integration: ratio
+          multiple: true
 
 set_schedule:
   name: Set schedule
@@ -23,8 +38,15 @@ set_schedule:
     Each slot must include a start time and an end time in HH:MM 24-hour
     format (e.g. "07:30") and a list of days (Monday-Sunday or 3-letter
     abbreviations like Mon/Tue).
-  target:
   fields:
+    device_id:
+      name: Device
+      description: The Ratio charger(s) to act on.
+      required: true
+      selector:
+        device:
+          integration: ratio
+          multiple: true
     slots:
       name: Slots
       description: >-

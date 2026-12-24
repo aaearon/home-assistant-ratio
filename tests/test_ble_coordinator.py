@@ -1108,3 +1108,132 @@ async def test_async_start_priming_rejects_name_only_spoof(
         coord.async_start()
 
     assert coord._wake_event.is_set() is False
+
+
+# ---------------------------------------------------------------------------
+# Session loop resilience and reconnect pacing
+# ---------------------------------------------------------------------------
+
+
+async def _drive_loop(hass, clients, *, sleeps_wanted: int):
+    """Run the loop over ``clients`` and return the delays it slept."""
+    sleeps: list[float] = []
+    reached = asyncio.Event()
+    real_sleep = asyncio.sleep
+    made: list[MagicMock] = []
+
+    async def _record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        if len(sleeps) >= sleeps_wanted:
+            reached.set()
+            await asyncio.Event().wait()  # park until cancelled
+        await real_sleep(0)
+
+    def _make(_device):
+        client = clients(len(made))
+        made.append(client)
+        return client
+
+    coord = _make_coordinator(hass)
+    _stub_coordinator_for_session(coord)
+    with (
+        patch(
+            "custom_components.ratio.ble.async_discovered_service_info",
+            return_value=[_make_service_info()],
+        ),
+        patch("custom_components.ratio.ble.BleClient", side_effect=_make),
+        patch("custom_components.ratio.ble.asyncio.sleep", side_effect=_record_sleep),
+    ):
+        task = asyncio.create_task(coord._session_loop())
+        try:
+            await asyncio.wait_for(reached.wait(), timeout=1.0)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    return sleeps
+
+
+def _clean_disconnect_client() -> MagicMock:
+    client = _make_ble_client_mock(_make_sensor_response())
+    client.disconnect_future.set_result(None)
+
+    async def _poll(period: float = 3.0):
+        await asyncio.Event().wait()
+        yield
+
+    client.poll_sensor_values = _poll
+    return client
+
+
+def _one_sample_then(error: Exception) -> MagicMock:
+    client = _make_ble_client_mock(_make_sensor_response())
+
+    async def _poll(period: float = 3.0):
+        yield _make_sensor_response()
+        raise error
+
+    client.poll_sensor_values = _poll
+    return client
+
+
+@pytest.mark.asyncio
+async def test_session_loop_survives_unexpected_exception(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A malformed frame is a failed session, not the end of the loop."""
+    sleeps = await _drive_loop(
+        hass, lambda _n: _one_sample_then(KeyError("result")), sleeps_wanted=2
+    )
+    assert sleeps == [2.0, 4.0]
+    assert "KeyError" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_session_loop_backs_off_on_clean_short_sessions(
+    hass: HomeAssistant,
+) -> None:
+    """Accept-then-drop must not spin."""
+    sleeps = await _drive_loop(
+        hass, lambda _n: _clean_disconnect_client(), sleeps_wanted=8
+    )
+    assert sleeps == [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0]
+
+
+@pytest.mark.asyncio
+async def test_session_loop_backoff_grows_on_connect_then_fail(
+    hass: HomeAssistant,
+) -> None:
+    def _make(_n: int) -> MagicMock:
+        client = _make_ble_client_mock(_make_sensor_response())
+
+        async def _poll(period: float = 3.0):
+            raise RatioBleConnectionError("dropped")
+            yield
+
+        client.poll_sensor_values = _poll
+        return client
+
+    sleeps = await _drive_loop(hass, _make, sleeps_wanted=3)
+    assert sleeps == [2.0, 4.0, 8.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["clean", "error"])
+async def test_session_loop_healthy_session_resets_backoff(
+    hass: HomeAssistant, ending: str
+) -> None:
+    """A drop after a healthy session reconnects after about a second."""
+
+    def _make(n: int) -> MagicMock:
+        if n < 2:
+            client = _make_ble_client_mock(_make_sensor_response())
+            client.connect = AsyncMock(side_effect=RatioBleConnectionError("no"))
+            return client
+        if ending == "error":
+            return _one_sample_then(RatioBleConnectionError("dropped"))
+        return _make_ble_client_mock(_make_sensor_response())
+
+    with patch("custom_components.ratio.ble._HEALTHY_SESSION_S", 0.0):
+        sleeps = await _drive_loop(hass, _make, sleeps_wanted=4)
+    assert sleeps == [2.0, 4.0, 1.0, 1.0]

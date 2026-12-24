@@ -13,10 +13,12 @@ from homeassistant.components.recorder.models.statistics import (
 )
 
 from custom_components.ratio.statistics import (
+    HourRow,
     async_get_last_statistic,
     async_get_last_sum,
     build_metadata,
     build_statistics,
+    merge_rows,
     statistic_id_for,
 )
 
@@ -279,3 +281,23 @@ async def test_async_get_last_statistic_returns_none_for_unknown_statistic() -> 
         ),
     ):
         assert await async_get_last_statistic(hass, "UNKNOWN02") is None
+
+
+def test_merge_rows_keeps_the_offset_a_series_starts_with() -> None:
+    """A series may start above zero, e.g. after the user cleared older rows."""
+    h1, h2, h3 = 3600 * 480_000, 3600 * 480_001, 3600 * 480_002
+    rows = [HourRow(h2, 1000.0, 11_000.0), HourRow(h3, 500.0, 11_500.0)]
+    assert merge_rows(rows, [_session("late", h1, 300)], [], h3, 11_500.0) == [
+        HourRow(h1, 300.0, 10_300.0),
+        HourRow(h2, 1000.0, 11_300.0),
+        HourRow(h3, 500.0, 11_800.0),
+    ]
+
+
+def test_merge_rows_leaves_earlier_rows_out() -> None:
+    h1, h2, h3 = 3600 * 480_000, 3600 * 480_001, 3600 * 480_002
+    rows = [HourRow(h1, 1000.0, 1000.0), HourRow(h3, 500.0, 1500.0)]
+    assert merge_rows(rows, [_session("late", h2, 300)], [], h3, 1500.0) == [
+        HourRow(h2, 300.0, 1300.0),
+        HourRow(h3, 500.0, 1800.0),
+    ]

@@ -117,9 +117,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: RatioConfigEntry) -> boo
 
         # Schedule the first history refresh as a background task — it may
         # trigger a 30-day backfill and must not block config entry setup.
+        # ``async_refresh`` logs failures and starts reauth itself; nothing would
+        # retrieve an exception raised out of this task.
         entry.async_create_background_task(
             hass,
-            history_coordinator.async_config_entry_first_refresh(),
+            history_coordinator.async_refresh(),
             "ratio_history_first_refresh",
         )
 
@@ -152,7 +154,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: RatioConfigEntry) -> bo
             await entry.runtime_data.client.__aexit__(None, None, None)
         except Exception:  # noqa: BLE001 — closing path; never raise on unload.
             _LOGGER.debug("Error closing RatioClient", exc_info=True)
-        if len(hass.config_entries.async_loaded_entries(DOMAIN)) <= 1:
+        # The entry being unloaded is no longer counted as loaded.
+        if not hass.config_entries.async_loaded_entries(DOMAIN):
             await async_unload_services(hass)
     return unload_ok
 

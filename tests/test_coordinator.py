@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Generator
+from contextlib import nullcontext
 from datetime import timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -21,8 +23,12 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.ratio.const import DOMAIN
-from custom_components.ratio.coordinator import RatioCoordinator, RatioData
+from custom_components.ratio.const import DOMAIN, POST_WRITE_SETTLE_SECONDS
+from custom_components.ratio.coordinator import (
+    CHARGE_COMMAND_PENDING_SECONDS,
+    RatioCoordinator,
+    RatioData,
+)
 
 
 def _stub_new_methods(client: MagicMock) -> None:
@@ -319,28 +325,6 @@ async def test_update_keeps_last_known_vehicles_on_failure(
     assert coord.data.vehicles[0].vehicle_id == "v1"
 
 
-@pytest.mark.asyncio
-async def test_update_rate_limit_in_parallel_settings(
-    hass: HomeAssistant,
-) -> None:
-    """Rate limit in parallel settings fetch should raise UpdateFailed."""
-    from aioratio.exceptions import RatioRateLimitError
-    from homeassistant.helpers.update_coordinator import UpdateFailed
-
-    client = MagicMock()
-    _stub_new_methods(client)
-    client.chargers_overview = AsyncMock(return_value=[_overview("ABC123")])
-    client.user_settings = AsyncMock(side_effect=RatioRateLimitError("429"))
-    client.solar_settings = AsyncMock(return_value=None)
-    client.vehicles = AsyncMock(return_value=[])
-
-    entry = _make_entry(hass)
-    coord = RatioCoordinator(hass, client, entry)
-
-    with pytest.raises(UpdateFailed, match="rate limited"):
-        await coord._async_update_data()
-
-
 def _make_full_client(serial: str = "ABC123") -> MagicMock:
     """Build a mock client with all new methods stubbed."""
     client = MagicMock()
@@ -477,21 +461,18 @@ async def test_cpms_backoff_not_started_on_rate_limit(
     CPMS 10-minute backoff window.
 
     The bug: ``_cpms_last_fetch`` was set to ``now`` BEFORE ``asyncio.gather``
-    completed. A rate-limit in any branch of the gather raised UpdateFailed
-    but left the timestamp written, so the next ~10 successful polls skipped
-    CPMS refresh — silently freezing select.cpms options.
+    completed. A rate-limit in any branch of the gather left the timestamp
+    written, so the next ~10 successful polls skipped CPMS refresh — silently
+    freezing select.cpms options.
     """
     from aioratio.exceptions import RatioRateLimitError
-    from homeassistant.helpers.update_coordinator import UpdateFailed
 
     client = _make_full_client()
-    # Force a rate limit so gather raises before CPMS results land.
     client.diagnostics = AsyncMock(side_effect=RatioRateLimitError("429"))
     entry = _make_entry(hass)
     coord = RatioCoordinator(hass, client, entry)
 
-    with pytest.raises(UpdateFailed, match="rate limited"):
-        await coord._async_update_data()
+    await coord._async_update_data()
 
     # The CPMS backoff timestamp must not have been written.
     assert coord._cpms_last_fetch is None
@@ -514,8 +495,6 @@ async def test_settle_refresh_deadline_resets_on_every_write(
     reschedules. Writes at t=0 and t=9 would then refresh at t=10, one second
     after the second write and squarely inside the propagation window.
     """
-    from custom_components.ratio.const import POST_WRITE_SETTLE_SECONDS
-
     assert POST_WRITE_SETTLE_SECONDS > 6  # above the observed propagation lag
 
     client = _make_full_client()
@@ -571,7 +550,9 @@ async def test_settle_refresh_survives_a_scheduled_poll(
     await coord.async_refresh()
     reads_after_poll = client.chargers_overview.await_count
 
-    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=15))
+    async_fire_time_changed(
+        hass, dt_util.utcnow() + timedelta(seconds=POST_WRITE_SETTLE_SECONDS + 5)
+    )
     await hass.async_block_till_done()
 
     assert client.chargers_overview.await_count == reads_after_poll + 1
@@ -898,3 +879,355 @@ async def test_overview_rate_limit_raises_update_failed_no_retry(
 
     assert client.chargers_overview.await_count == 1
     mock_sleep.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Charge commands and the preferred vehicle
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def clock() -> Generator[MagicMock]:
+    """Drive the coordinator's monotonic clock by hand."""
+    with patch(
+        "custom_components.ratio.coordinator.time.monotonic", return_value=1000.0
+    ) as mock:
+        yield mock
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_charge_command_is_pending_from_before_the_put(
+    hass: HomeAssistant, clock: MagicMock, fails: bool
+) -> None:
+    """The cached state is distrusted while and after the PUT, even a failed one."""
+    from aioratio.exceptions import RatioConnectionError
+    from homeassistant.exceptions import HomeAssistantError
+
+    client = _make_full_client()
+    coord = RatioCoordinator(hass, client, _make_entry(hass))
+    during: list[bool] = []
+
+    async def _slow_put(*_args: Any, **_kwargs: Any) -> None:
+        during.append(coord.charge_command_pending("ABC123"))
+        clock.return_value += 30
+        if fails:
+            raise RatioConnectionError("timeout")
+
+    client.start_charge = AsyncMock(side_effect=_slow_put)
+    assert coord.charge_command_pending("ABC123") is False
+
+    with pytest.raises(HomeAssistantError) if fails else nullcontext():
+        await coord.async_charge_command("ABC123", start=True)
+
+    assert during == [True]
+    # The window restarts when the PUT returns: a slow one may only just have landed.
+    clock.return_value += CHARGE_COMMAND_PENDING_SECONDS - 1
+    assert coord.charge_command_pending("ABC123") is True
+    assert coord.charge_command_pending("OTHER") is False
+    clock.return_value += 1
+    assert coord.charge_command_pending("ABC123") is False
+    await coord.async_shutdown()
+
+
+async def test_charge_command_arguments(hass: HomeAssistant) -> None:
+    """``vehicle_id`` is only passed when there is one, and never with a stop."""
+    client = _make_full_client()
+    client.start_charge = AsyncMock()
+    client.stop_charge = AsyncMock()
+    coord = RatioCoordinator(hass, client, _make_entry(hass))
+
+    await coord.async_charge_command("ABC123", start=True)
+    client.start_charge.assert_awaited_once_with("ABC123")
+    await coord.async_charge_command("ABC123", start=True, vehicle_id="v1")
+    client.start_charge.assert_awaited_with("ABC123", vehicle_id="v1")
+    await coord.async_charge_command("ABC123", start=False)
+    client.stop_charge.assert_awaited_once_with("ABC123")
+    await coord.async_shutdown()
+
+
+async def test_start_vehicle_id_drops_a_deleted_vehicle(hass: HomeAssistant) -> None:
+    """A preferred vehicle deleted in the app is not sent, but stays stored."""
+    from aioratio.exceptions import RatioApiError
+
+    client = _make_full_client()
+    client.vehicles = AsyncMock(side_effect=RatioApiError("boom"))
+    coord = RatioCoordinator(hass, client, _make_entry(hass))
+    await coord.async_set_preferred_vehicle("ABC123", "v1")
+    assert coord.start_vehicle_id("ABC123") == "v1"
+
+    # Never fetched: the list being empty proves nothing.
+    await coord.async_refresh()
+    assert coord.start_vehicle_id("ABC123") == "v1"
+
+    client.vehicles = AsyncMock(return_value=[Vehicle("v1", "Car")])
+    await coord.async_refresh()
+    assert coord.start_vehicle_id("ABC123") == "v1"
+    assert coord.start_vehicle_id("OTHER") is None
+
+    client.vehicles = AsyncMock(return_value=[])
+    await coord.async_refresh()
+    assert coord.start_vehicle_id("ABC123") is None
+    assert coord.preferred_vehicle == {"ABC123": "v1"}
+
+
+async def test_clear_preferred_vehicle_persists(hass: HomeAssistant) -> None:
+    client = _make_full_client()
+    entry = _make_entry(hass)
+    coord = RatioCoordinator(hass, client, entry)
+    await coord.async_set_preferred_vehicle("A", "v1")
+    await coord.async_set_preferred_vehicle("B", "v2")
+
+    await coord.async_clear_preferred_vehicle("A")
+    await coord.async_clear_preferred_vehicle("never-set")
+
+    reloaded = RatioCoordinator(hass, client, entry)
+    await reloaded.async_load_preferences()
+    assert reloaded.preferred_vehicle == {"B": "v2"}
+
+
+# ---------------------------------------------------------------------------
+# Rejected credentials
+# ---------------------------------------------------------------------------
+
+SECONDARY_FETCHES = (
+    "user_settings",
+    "solar_settings",
+    "vehicles",
+    "diagnostics",
+    "ocpp_settings",
+    "cpms_options",
+)
+
+
+@pytest.mark.parametrize("method", SECONDARY_FETCHES)
+async def test_secondary_auth_error_keeps_the_previous_value(
+    hass: HomeAssistant, freezer: Any, method: str
+) -> None:
+    """One endpoint refusing 401 must not take the entry down or start reauth."""
+    from aioratio.exceptions import RatioAuthError
+
+    client = _make_full_client()
+    client.vehicles = AsyncMock(return_value=[Vehicle("v1", "Car")])
+    entry = _make_entry(hass)
+    coord = RatioCoordinator(hass, client, entry)
+    await coord.async_config_entry_first_refresh()
+    cached = getattr(coord.data, method)
+
+    freezer.tick(timedelta(minutes=11))  # past the CPMS cadence
+    failing = AsyncMock(side_effect=RatioAuthError("rejected"))
+    setattr(client, method, failing)
+    await coord.async_refresh()
+
+    failing.assert_awaited_once()
+    assert coord.last_update_success is True
+    assert getattr(coord.data, method) == cached
+    assert cached
+    assert hass.config_entries.flow.async_progress() == []
+
+
+async def test_command_auth_error_is_reported_and_rechecked(
+    hass: HomeAssistant,
+) -> None:
+    """The refresh lets the overview decide whether the credentials are bad."""
+    from aioratio.exceptions import RatioAuthError
+    from homeassistant.exceptions import HomeAssistantError
+
+    client = _make_full_client()
+    client.set_user_settings = AsyncMock(side_effect=RatioAuthError("rejected"))
+    coord = RatioCoordinator(hass, client, _make_entry(hass))
+
+    with pytest.raises(HomeAssistantError) as excinfo:
+        await coord.request_command(client.set_user_settings, "ABC123")
+
+    assert excinfo.value.translation_key == "command_failed"
+    assert coord._settle_unsub is not None
+    await coord.async_shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Chargers missing from the overview
+# ---------------------------------------------------------------------------
+
+
+async def test_empty_overviews_never_prune_the_preference(
+    hass: HomeAssistant,
+) -> None:
+    """``aioratio`` returns ``[]`` for an empty or odd 200 body."""
+    client = _make_full_client()
+    entry = _make_entry(hass)
+    coord = RatioCoordinator(hass, client, entry)
+    await coord.async_set_preferred_vehicle("ABC123", "v1")
+    await coord.async_refresh()
+
+    client.chargers_overview = AsyncMock(return_value=[])
+    for _ in range(12):
+        await coord.async_refresh()
+
+    reloaded = RatioCoordinator(hass, client, entry)
+    await reloaded.async_load_preferences()
+    assert reloaded.preferred_vehicle == {"ABC123": "v1"}
+
+
+async def test_preference_is_pruned_after_ten_consecutive_missing_polls(
+    hass: HomeAssistant,
+) -> None:
+    client = _make_full_client()
+    entry = _make_entry(hass)
+    coord = RatioCoordinator(hass, client, entry)
+    await coord.async_set_preferred_vehicle("ABC123", "v1")
+    await coord.async_set_preferred_vehicle("GONE", "v2")
+
+    for _ in range(9):
+        await coord.async_refresh()
+    # Seen once: the count starts over.
+    client.chargers_overview.return_value = [_overview("ABC123"), _overview("GONE")]
+    await coord.async_refresh()
+    client.chargers_overview.return_value = [_overview("ABC123")]
+    for _ in range(9):
+        await coord.async_refresh()
+    assert coord.preferred_vehicle == {"ABC123": "v1", "GONE": "v2"}
+    assert "GONE" in coord.data.user_settings
+
+    await coord.async_refresh()
+    assert coord.preferred_vehicle == {"ABC123": "v1"}
+    assert "GONE" not in coord.data.user_settings
+    reloaded = RatioCoordinator(hass, client, entry)
+    await reloaded.async_load_preferences()
+    assert reloaded.preferred_vehicle == {"ABC123": "v1"}
+
+
+# ---------------------------------------------------------------------------
+# Rate-limit backoff
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("method", SECONDARY_FETCHES)
+async def test_secondary_rate_limit_keeps_the_fresh_overview(
+    hass: HomeAssistant, freezer: Any, method: str
+) -> None:
+    from aioratio.exceptions import RatioRateLimitError
+
+    client = _make_full_client()
+    client.vehicles = AsyncMock(return_value=[Vehicle("v1", "Car")])
+    coord = RatioCoordinator(hass, client, _make_entry(hass))
+    await coord.async_config_entry_first_refresh()
+    cached = getattr(coord.data, method)
+    assert cached
+
+    freezer.tick(timedelta(minutes=11))  # past the CPMS cadence
+    fresh = _overview("ABC123")
+    client.chargers_overview.return_value = [fresh]
+    setattr(client, method, AsyncMock(side_effect=RatioRateLimitError("429")))
+    await coord.async_refresh()
+
+    assert coord.last_update_success is True
+    assert coord.last_update_stale is False  # the overview is fresh
+    assert coord.data.chargers["ABC123"] is fresh
+    assert getattr(coord.data, method) == cached
+    assert coord.update_interval == timedelta(seconds=60)
+
+
+async def test_secondary_backoff_doubles_caps_and_resets(
+    hass: HomeAssistant, clock: MagicMock
+) -> None:
+    """The overview keeps polling while secondary fetches wait out their backoff."""
+    from aioratio.exceptions import RatioRateLimitError
+
+    client = _make_full_client()
+    coord = RatioCoordinator(hass, client, _make_entry(hass))
+    await coord.async_config_entry_first_refresh()
+    settings = coord.data.user_settings["ABC123"]
+
+    client.user_settings = AsyncMock(side_effect=RatioRateLimitError("429"))
+    await coord.async_refresh()
+    for number, delay in enumerate((120, 240, 480, 900, 900), start=1):
+        polls = client.chargers_overview.await_count
+        clock.return_value += delay - 1
+        await coord.async_refresh()
+        assert client.chargers_overview.await_count == polls + 1
+        assert client.user_settings.await_count == number
+        # Carried forward as the same object, which number entities rely on.
+        assert coord.data.user_settings["ABC123"] is settings
+        clock.return_value += 1
+        await coord.async_refresh()
+        assert client.user_settings.await_count == number + 1
+
+    clock.return_value += 900
+    client.user_settings = AsyncMock(return_value=UserSettings())
+    await coord.async_refresh()
+    await coord.async_refresh()
+    assert client.user_settings.await_count == 2
+
+    client.user_settings = AsyncMock(side_effect=RatioRateLimitError("429"))
+    await coord.async_refresh()
+    clock.return_value += 120
+    await coord.async_refresh()
+    assert client.user_settings.await_count == 2
+
+
+async def test_overview_backoff_doubles_caps_and_resets(hass: HomeAssistant) -> None:
+    from aioratio.exceptions import RatioRateLimitError
+
+    client = _make_full_client()
+    coord = RatioCoordinator(hass, client, _make_entry(hass))
+    await coord.async_config_entry_first_refresh()
+
+    client.chargers_overview = AsyncMock(side_effect=RatioRateLimitError("429"))
+    intervals: list[float] = []
+    for _ in range(5):
+        await coord.async_refresh()
+        assert coord.last_update_success is False
+        assert coord.update_interval is not None
+        intervals.append(coord.update_interval.total_seconds())
+    assert intervals == [120, 240, 480, 900, 900]
+
+    client.chargers_overview = AsyncMock(return_value=[_overview("ABC123")])
+    await coord.async_refresh()
+    assert coord.last_update_success is True
+    assert coord.update_interval == timedelta(seconds=60)
+
+    client.chargers_overview = AsyncMock(side_effect=RatioRateLimitError("429"))
+    await coord.async_refresh()
+    assert coord.update_interval == timedelta(seconds=120)
+
+
+async def test_overview_backoff_ends_with_a_different_failure(
+    hass: HomeAssistant,
+) -> None:
+    from aioratio.exceptions import RatioApiError, RatioRateLimitError
+
+    client = _make_full_client()
+    client.chargers_overview = AsyncMock(
+        side_effect=[RatioRateLimitError("429"), RatioApiError("nope", status=404)]
+    )
+    coord = RatioCoordinator(hass, client, _make_entry(hass))
+    await coord.async_refresh()
+    await coord.async_refresh()
+    assert coord.last_update_success is False
+    assert coord.update_interval == timedelta(seconds=60)
+
+
+async def test_settle_refresh_reads_settings_during_secondary_backoff(
+    hass: HomeAssistant,
+) -> None:
+    """A user's write is still confirmed while secondary fetches are backed off."""
+    from aioratio.exceptions import RatioRateLimitError
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    client = _make_full_client()
+    coord = RatioCoordinator(hass, client, _make_entry(hass))
+    client.diagnostics = AsyncMock(side_effect=RatioRateLimitError("429"))
+    await coord.async_refresh()
+    client.diagnostics = AsyncMock(return_value=ChargerDiagnostics())
+    await coord.async_refresh()
+    assert client.user_settings.await_count == 1  # backed off
+
+    await coord.request_command(client.set_user_settings, "ABC123")
+    async_fire_time_changed(
+        hass, dt_util.utcnow() + timedelta(seconds=POST_WRITE_SETTLE_SECONDS + 5)
+    )
+    await hass.async_block_till_done()
+
+    assert client.user_settings.await_count == 2
+    await coord.async_shutdown()

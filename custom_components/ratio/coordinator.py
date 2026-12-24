@@ -6,10 +6,12 @@ import asyncio
 import contextlib
 import logging
 import random
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime as _datetime_type
 from datetime import timedelta
+from functools import partial
 from typing import Any
 
 from aioratio import RatioClient
@@ -49,13 +51,26 @@ from .const import (
     STORAGE_VERSION,
 )
 from .statistics import (
+    HourRow,
     async_get_last_statistic,
     async_get_last_sum,
+    async_get_rows,
     async_import_sessions,
+    async_recorder_synced,
+    async_submit_rows,
     floor_hour_ts,
+    merge_rows,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+CHARGE_COMMAND_PENDING_SECONDS = 60
+"""How long the cached charging state is distrusted after a start/stop command."""
+
+RATE_LIMIT_BACKOFF_CAP = 900  # 15 minutes
+# Forget a charger only after this many consecutive non-empty overviews without
+# it: ``aioratio`` returns ``[]`` for an empty or odd 200 body.
+FORGET_CHARGER_POLLS = 10
 
 
 def _is_transient(err: Exception) -> bool:
@@ -63,7 +78,8 @@ def _is_transient(err: Exception) -> bool:
 
     ``RatioRateLimitError`` is a subclass of ``RatioApiError`` but is
     deliberately excluded even when it carries a 5xx-flavoured status — rate
-    limiting has its own backoff handling and must never be retried here.
+    limiting has its own backoff (``_RateLimitBackoff``) and must never be
+    retried here.
     """
     if isinstance(err, RatioConnectionError):
         return True
@@ -86,6 +102,24 @@ async def _retry_once[T](fetch: Callable[[], Awaitable[T]]) -> T:
             raise
         await asyncio.sleep(random.uniform(1, 3))
         return await fetch()
+
+
+class _RateLimitBackoff:
+    """Exponential delay after a 429; HA itself only polls at a fixed interval."""
+
+    def __init__(self, normal: int, cap: int) -> None:
+        self._normal = normal
+        self._cap = cap
+        self.seconds = normal
+
+    def grow(self) -> int:
+        """Double the delay, up to the cap, and return it."""
+        self.seconds = min(self.seconds * 2, self._cap)
+        return self.seconds
+
+    def reset(self) -> None:
+        """Return to the normal interval."""
+        self.seconds = self._normal
 
 
 class _TransientGraceMixin:
@@ -180,6 +214,23 @@ class RatioCoordinator(_TransientGraceMixin, DataUpdateCoordinator[RatioData]):
         # failure (after its own retry) by returning cached data instead of
         # flipping every entity to unavailable for one poll.
         self._init_grace()
+        # An empty vehicle list only proves a deletion once a fetch succeeded.
+        self._vehicles_fetched = False
+        # Serial -> consecutive non-empty overviews it was missing from.
+        self._missing_polls: dict[str, int] = {}
+        self._overview_backoff = _RateLimitBackoff(
+            DEFAULT_SCAN_INTERVAL, RATE_LIMIT_BACKOFF_CAP
+        )
+        # The secondary fetches back off on their own, so the overview can keep
+        # polling at the normal rate. Monotonic time until which they wait.
+        self._secondary_backoff = _RateLimitBackoff(
+            DEFAULT_SCAN_INTERVAL, RATE_LIMIT_BACKOFF_CAP
+        )
+        self._secondary_paused_until = 0.0
+        # Set by the settle refresh: read once despite the pause above.
+        self._force_secondary = False
+        # Serial -> monotonic time of the latest charge command.
+        self._charge_command_at: dict[str, float] = {}
         # Pending post-write settle refresh, if any. See POST_WRITE_SETTLE_SECONDS.
         self._settle_unsub: CALLBACK_TYPE | None = None
         self._prefs_store: Store[dict[str, Any]] = Store(
@@ -240,185 +291,222 @@ class RatioCoordinator(_TransientGraceMixin, DataUpdateCoordinator[RatioData]):
                 {"preferred_vehicle": dict(self.preferred_vehicle)}
             )
 
+    async def async_clear_preferred_vehicle(self, serial: str) -> None:
+        """Atomically drop and persist the preferred vehicle for ``serial``."""
+        async with self._prefs_lock:
+            if self.preferred_vehicle.pop(serial, None) is None:
+                return
+            await self._prefs_store.async_save(
+                {"preferred_vehicle": dict(self.preferred_vehicle)}
+            )
+
+    def start_vehicle_id(self, serial: str) -> str | None:
+        """Return the preferred vehicle to send with a start for ``serial``.
+
+        ``None`` when the vehicle is known to be deleted from the account. The
+        stored preference is left alone.
+        """
+        preferred = self.preferred_vehicle.get(serial)
+        if preferred is None or not self._vehicles_fetched or self.data is None:
+            return preferred
+        if any(v.vehicle_id == preferred for v in self.data.vehicles):
+            return preferred
+        return None
+
+    async def async_charge_command(
+        self, serial: str, *, start: bool, vehicle_id: str | None = None
+    ) -> None:
+        """Send a start or stop, distrusting the cached charging state meanwhile."""
+        self._charge_command_at[serial] = time.monotonic()
+        try:
+            if not start:
+                await self.request_command(self.client.stop_charge, serial)
+            elif vehicle_id is None:
+                await self.request_command(self.client.start_charge, serial)
+            else:
+                await self.request_command(
+                    self.client.start_charge, serial, vehicle_id=vehicle_id
+                )
+        finally:
+            # Restart the window: a slow PUT may only just have landed, and a
+            # failed one may have landed anyway.
+            self._charge_command_at[serial] = time.monotonic()
+
+    def charge_command_pending(self, serial: str) -> bool:
+        """Whether a recent charge command makes the cached state untrustworthy."""
+        sent_at = self._charge_command_at.get(serial)
+        return (
+            sent_at is not None
+            and time.monotonic() - sent_at < CHARGE_COMMAND_PENDING_SECONDS
+        )
+
     async def _async_update_data(self) -> RatioData:
-        """Fetch chargers, then per-charger user/solar settings + vehicles in parallel."""
+        """Fetch chargers, then the secondary per-charger data + vehicles in parallel."""
         try:
             overviews = await _retry_once(self.client.chargers_overview)
         except RatioAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except RatioRateLimitError as err:
             # Subclass of RatioApiError — must be caught first.
-            raise UpdateFailed(f"rate limited; backing off: {err}") from err
+            delay = self._overview_backoff.grow()
+            self.update_interval = timedelta(seconds=delay)
+            raise UpdateFailed(
+                f"rate limited; backing off for {delay} s: {err}"
+            ) from err
         except (RatioConnectionError, RatioApiError) as err:
+            self._reset_overview_backoff()
             # Issue #88: a transient failure that survives the retry above is
             # graced for one cycle (cached data kept, entities stay available).
             if self._try_grace("chargers_overview", err, self.data):
                 return self.data
             raise UpdateFailed(str(err)) from err
 
+        self._reset_overview_backoff()
         self._note_success()
 
         chargers = {ov.serial_number: ov for ov in overviews}
-        prev: RatioData | None = self.data
+        prev = self.data if self.data is not None else RatioData()
+        rate_limited = False
 
-        async def _settings(serial: str) -> tuple[str, UserSettings | None]:
+        async def _fetch[T](what: str, call: Callable[[], Awaitable[T]]) -> T | None:
+            """Return ``None`` on failure, so the previous value is kept.
+
+            The overview is the credential check, so a rejection here does not
+            start reauth: one endpoint refusing forever would loop it.
+            """
+            nonlocal rate_limited
             try:
-                return serial, await self.client.user_settings(serial)
-            except RatioRateLimitError:
-                # Re-raise so the whole cycle fails with UpdateFailed and HA
-                # applies its built-in backoff — better than silently dropping
-                # settings refreshes every poll.
-                raise
-            except (RatioConnectionError, RatioApiError) as err:
-                _LOGGER.debug("user_settings(%s) failed: %s", serial, err)
-                return serial, None
+                return await call()
+            except RatioRateLimitError as err:
+                rate_limited = True
+                _LOGGER.debug("%s rate limited: %s", what, err)
+            except (RatioAuthError, RatioConnectionError, RatioApiError) as err:
+                _LOGGER.debug("%s failed: %s", what, err)
+            return None
 
-        async def _solar(serial: str) -> tuple[str, SolarSettings | None]:
-            try:
-                return serial, await self.client.solar_settings(serial)
-            except RatioRateLimitError:
-                raise
-            except (RatioConnectionError, RatioApiError) as err:
-                _LOGGER.debug("solar_settings(%s) failed: %s", serial, err)
-                return serial, None
-
-        async def _vehicles() -> list[Vehicle] | None:
-            try:
-                return await self.client.vehicles()
-            except RatioRateLimitError:
-                raise
-            except (RatioConnectionError, RatioApiError) as err:
-                _LOGGER.debug("vehicles() failed: %s", err)
-                return None
-
-        async def _diagnostics(serial: str) -> tuple[str, ChargerDiagnostics | None]:
-            try:
-                return serial, await self.client.diagnostics(serial)
-            except RatioRateLimitError:
-                raise
-            except (RatioConnectionError, RatioApiError) as err:
-                _LOGGER.debug("diagnostics(%s) failed: %s", serial, err)
-                return serial, None
-
-        async def _ocpp_settings(
-            serial: str,
-        ) -> tuple[str, InstallerOcppSettings | None]:
-            try:
-                return serial, await self.client.ocpp_settings(serial)
-            except RatioRateLimitError:
-                raise
-            except (RatioConnectionError, RatioApiError) as err:
-                _LOGGER.debug("ocpp_settings(%s) failed: %s", serial, err)
-                return serial, None
-
-        async def _cpms_options(serial: str) -> tuple[str, list[CpmsConfig] | None]:
-            try:
-                return serial, await self.client.cpms_options(serial)
-            except RatioRateLimitError:
-                raise
-            except (RatioConnectionError, RatioApiError) as err:
-                _LOGGER.debug("cpms_options(%s) failed: %s", serial, err)
-                return serial, None
-
-        # Refresh CPMS at most every 10 minutes regardless of how many
-        # coordinator updates occur (command-triggered refreshes advance
-        # the old tick counter too quickly). Only commit the timestamp once
-        # the gather has actually returned — a rate-limit (or any failure)
-        # mid-gather must not consume the backoff window.
-        now = dt_util.utcnow()
-        fetch_cpms = self._cpms_last_fetch is None or (
-            now - self._cpms_last_fetch
-        ) >= timedelta(minutes=10)
-
-        try:
-            (
-                settings_results,
-                solar_results,
-                vehicles_result,
-                diagnostics_results,
-                ocpp_results,
-                cpms_results,
-            ) = await asyncio.gather(
-                asyncio.gather(*(_settings(s) for s in chargers)),
-                asyncio.gather(*(_solar(s) for s in chargers)),
-                _vehicles(),
-                asyncio.gather(*(_diagnostics(s) for s in chargers)),
-                asyncio.gather(*(_ocpp_settings(s) for s in chargers)),
-                asyncio.gather(*(_cpms_options(s) for s in chargers))
-                if fetch_cpms
-                else asyncio.gather(),
+        async def _fetch_each[T](
+            what: str, call: Callable[[str], Awaitable[T]]
+        ) -> dict[str, T]:
+            """Fetch per charger, leaving out the ones that failed."""
+            results = await asyncio.gather(
+                *(
+                    _fetch(f"{what}({serial})", partial(call, serial))
+                    for serial in chargers
+                )
             )
-        except RatioRateLimitError as err:
-            raise UpdateFailed(f"rate limited; backing off: {err}") from err
+            return {
+                serial: value
+                for serial, value in zip(chargers, results, strict=True)
+                if value is not None
+            }
 
-        if fetch_cpms:
-            self._cpms_last_fetch = now
+        fresh = RatioData()
+        vehicles: list[Vehicle] | None = None
+        if self._force_secondary or time.monotonic() >= self._secondary_paused_until:
+            self._force_secondary = False
+            # Refresh CPMS at most every 10 minutes regardless of how many
+            # coordinator updates occur (command-triggered refreshes advance
+            # the old tick counter too quickly). Only commit the timestamp once
+            # the gather has returned without a rate limit, which must not
+            # consume the window.
+            now = dt_util.utcnow()
+            fetch_cpms = self._cpms_last_fetch is None or (
+                now - self._cpms_last_fetch
+            ) >= timedelta(minutes=10)
 
-        user_settings: dict[str, UserSettings] = {}
-        for serial, settings in settings_results:
-            if settings is not None:
-                user_settings[serial] = settings
-            elif prev is not None and serial in prev.user_settings:
-                user_settings[serial] = prev.user_settings[serial]
+            async def _cpms_options() -> dict[str, list[CpmsConfig]]:
+                if not fetch_cpms:
+                    return {}
+                return await _fetch_each("cpms_options", self.client.cpms_options)
 
-        solar_settings: dict[str, SolarSettings] = {}
-        for solar_serial, solar_setting in solar_results:
-            if solar_setting is not None:
-                solar_settings[solar_serial] = solar_setting
-            elif prev is not None and solar_serial in prev.solar_settings:
-                solar_settings[solar_serial] = prev.solar_settings[solar_serial]
+            (
+                fresh.user_settings,
+                fresh.solar_settings,
+                vehicles,
+                fresh.diagnostics,
+                fresh.ocpp_settings,
+                fresh.cpms_options,
+            ) = await asyncio.gather(
+                _fetch_each("user_settings", self.client.user_settings),
+                _fetch_each("solar_settings", self.client.solar_settings),
+                _fetch("vehicles()", self.client.vehicles),
+                _fetch_each("diagnostics", self.client.diagnostics),
+                _fetch_each("ocpp_settings", self.client.ocpp_settings),
+                _cpms_options(),
+            )
 
-        vehicles = (
-            vehicles_result
-            if vehicles_result is not None
-            else (prev.vehicles if prev is not None else [])
+            if rate_limited:
+                delay = self._secondary_backoff.grow()
+                self._secondary_paused_until = time.monotonic() + delay
+                _LOGGER.warning(
+                    "Settings, vehicles and diagnostics rate limited; keeping "
+                    "previous values and backing off for %d s",
+                    delay,
+                )
+            else:
+                self._secondary_backoff.reset()
+                self._secondary_paused_until = 0.0
+                if fetch_cpms:
+                    self._cpms_last_fetch = now
+
+        if vehicles is not None:
+            self._vehicles_fetched = True
+
+        gone = await self._async_forget_missing_chargers(chargers, prev)
+
+        def _merge[T](old: dict[str, T], new: dict[str, T]) -> dict[str, T]:
+            """Carry over what was not read, also for a briefly missing charger."""
+            return {s: v for s, v in (old | new).items() if s not in gone}
+
+        return RatioData(
+            chargers=chargers,
+            user_settings=_merge(prev.user_settings, fresh.user_settings),
+            solar_settings=_merge(prev.solar_settings, fresh.solar_settings),
+            vehicles=vehicles if vehicles is not None else prev.vehicles,
+            diagnostics=_merge(prev.diagnostics, fresh.diagnostics),
+            ocpp_settings=_merge(prev.ocpp_settings, fresh.ocpp_settings),
+            cpms_options=_merge(prev.cpms_options, fresh.cpms_options),
         )
 
-        diagnostics: dict[str, ChargerDiagnostics] = {}
-        for serial, diag in diagnostics_results:
-            if diag is not None:
-                diagnostics[serial] = diag
-            elif prev is not None and serial in prev.diagnostics:
-                diagnostics[serial] = prev.diagnostics[serial]
+    @callback
+    def _reset_overview_backoff(self) -> None:
+        self._overview_backoff.reset()
+        self.update_interval = timedelta(seconds=self._overview_backoff.seconds)
 
-        ocpp_settings_map: dict[str, InstallerOcppSettings] = {}
-        for serial, ocpp in ocpp_results:
-            if ocpp is not None:
-                ocpp_settings_map[serial] = ocpp
-            elif prev is not None and serial in prev.ocpp_settings:
-                ocpp_settings_map[serial] = prev.ocpp_settings[serial]
+    async def _async_forget_missing_chargers(
+        self, chargers: dict[str, ChargerOverview], prev: RatioData
+    ) -> set[str]:
+        """Return the chargers to forget, dropping their stored preference.
 
-        cpms_options_map: dict[str, list[CpmsConfig]] = {}
-        if fetch_cpms:
-            for serial, opts in cpms_results:
-                if opts is not None:
-                    cpms_options_map[serial] = opts
-                elif prev is not None and serial in prev.cpms_options:
-                    cpms_options_map[serial] = prev.cpms_options[serial]
-        elif prev is not None:
-            cpms_options_map = dict(prev.cpms_options)
-
-        # Drop preferred_vehicle entries whose charger is no longer reported by
-        # the cloud — keeps the persisted dict bounded over years of polling
-        # as users add and remove devices from their account.
-        stale = set(self.preferred_vehicle) - set(chargers)
-        if stale:
+        Keeps the persisted dict bounded over years of polling as users add
+        and remove devices from their account.
+        """
+        if not chargers:
+            return set()
+        known = set(self.preferred_vehicle).union(
+            prev.user_settings,
+            prev.solar_settings,
+            prev.diagnostics,
+            prev.ocpp_settings,
+            prev.cpms_options,
+        )
+        self._missing_polls = {
+            serial: self._missing_polls.get(serial, 0) + 1
+            for serial in known - set(chargers)
+        }
+        gone = {
+            serial
+            for serial, polls in self._missing_polls.items()
+            if polls >= FORGET_CHARGER_POLLS
+        }
+        if gone & set(self.preferred_vehicle):
             async with self._prefs_lock:
-                for serial in stale:
+                for serial in gone:
                     self.preferred_vehicle.pop(serial, None)
                 await self._prefs_store.async_save(
                     {"preferred_vehicle": dict(self.preferred_vehicle)}
                 )
-
-        return RatioData(
-            chargers=chargers,
-            user_settings=user_settings,
-            solar_settings=solar_settings,
-            vehicles=vehicles,
-            diagnostics=diagnostics,
-            ocpp_settings=ocpp_settings_map,
-            cpms_options=cpms_options_map,
-        )
+        return gone
 
     async def request_command(
         self,
@@ -441,6 +529,14 @@ class RatioCoordinator(_TransientGraceMixin, DataUpdateCoordinator[RatioData]):
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="connection_error",
+                translation_placeholders={"command": name, "error": str(err)},
+            ) from err
+        except RatioAuthError as err:
+            # The overview decides whether the credentials are really bad.
+            self._schedule_settle_refresh()
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="command_failed",
                 translation_placeholders={"command": name, "error": str(err)},
             ) from err
         except RatioApiError as err:
@@ -490,6 +586,7 @@ class RatioCoordinator(_TransientGraceMixin, DataUpdateCoordinator[RatioData]):
     async def _async_settle_refresh(self, _now: _datetime_type) -> None:
         """Read back the written document once the cloud has propagated it."""
         self._settle_unsub = None
+        self._force_secondary = True
         await self.async_request_refresh()
 
     async def async_shutdown(self) -> None:
@@ -503,6 +600,7 @@ class RatioCoordinator(_TransientGraceMixin, DataUpdateCoordinator[RatioData]):
 # ---------------------------------------------------------------------------
 
 HISTORY_SCAN_INTERVAL = 300  # 5 minutes
+HISTORY_BACKOFF_CAP = 3600  # 60 minutes
 STORAGE_KEY_HISTORY = "history"
 HISTORY_BACKFILL_DAYS = 30
 HISTORY_OVERLAP_SECONDS = 3600  # 1-hour overlap on incremental polls
@@ -561,6 +659,16 @@ class RatioHistoryCoordinator(
         self._empty_poll_watermark: dict[str, int] = {}
         self._seen_ids: dict[str, list[str]] = {}
         self._running_total: dict[str, float] = {}
+        # Last hour known to have a statistics row. A new session in or before
+        # it needs a rebuild of the later rows instead of an append.
+        self._last_written_hour: dict[str, int] = {}
+        # Rebuilt rows, saved together with the bookkeeping that counts them and
+        # only then written. A crash in between replays them, where merging the
+        # session a second time would count it twice.
+        self._pending_rows: dict[str, list[HourRow]] = {}
+        # Last recorder hour at seeding, kept until that serial is processed.
+        self._seeded_hour: dict[str, int] = {}
+        self._backoff = _RateLimitBackoff(HISTORY_SCAN_INTERVAL, HISTORY_BACKOFF_CAP)
         # Recent sessions persisted to survive HA restarts (self.data is None
         # on first refresh after restart; this seeds the surface list).
         self._persisted_sessions: dict[str, list[Session]] = {}
@@ -630,7 +738,33 @@ class RatioHistoryCoordinator(
             )
             if latest_end and self._last_imported_end_time.get(serial, 0) > latest_end:
                 self._last_imported_end_time[serial] = latest_end
+        if isinstance(stored, dict):
+            self._load_statistics_state(stored)
         self._loaded = True
+
+    def _load_statistics_state(self, stored: dict[str, Any]) -> None:
+        """Hydrate the last written hour and any rebuilt rows not yet written."""
+        pending = stored.get("pending_rows")
+        if isinstance(pending, dict):
+            for serial, rows in pending.items():
+                self._pending_rows[str(serial)] = [
+                    HourRow(int(start), float(state), float(total))
+                    for start, state, total in rows
+                ]
+        hours = stored.get("last_written_hour")
+        if isinstance(hours, dict):
+            self._last_written_hour = {str(k): int(v) for k, v in hours.items()}
+        # Stores from older versions lack it: use the latest imported session,
+        # or the cursor, which is never earlier than the last written hour.
+        for serial in {*self._running_total, *self._last_imported_end_time}:
+            if serial in self._last_written_hour:
+                continue
+            latest = max(
+                map(_session_begin, self._persisted_sessions.get(serial, [])),
+                default=0,
+            ) or self._last_imported_end_time.get(serial, 0)
+            if latest:
+                self._last_written_hour[serial] = floor_hour_ts(latest)
 
     async def _recover_missing_sessions(self, serials: list[str]) -> None:
         """One-shot backfill of the persisted-sessions cache after upgrade.
@@ -687,6 +821,11 @@ class RatioHistoryCoordinator(
                 "empty_poll_watermark": dict(self._empty_poll_watermark),
                 "seen_ids": {k: list(v) for k, v in self._seen_ids.items()},
                 "running_total": dict(self._running_total),
+                "last_written_hour": dict(self._last_written_hour),
+                "pending_rows": {
+                    serial: [list(row) for row in rows]
+                    for serial, rows in self._pending_rows.items()
+                },
                 "sessions": sessions_to_persist,
             }
         )
@@ -746,7 +885,8 @@ class RatioHistoryCoordinator(
         recorder overwrites rows by ``(metadata_id, start)`` without
         recalculating later rows, so writing into a window that precedes (or
         even follows) existing rows can silently desynchronize the ``sum``
-        column from reality. There is no "insert and recompute" path.
+        column from reality. The live poll's rebuild for late sessions is not
+        used here.
 
         Raises:
             ServiceValidationError: if ``begin_time`` predates
@@ -827,6 +967,58 @@ class RatioHistoryCoordinator(
             )
         return imported
 
+    def _recorder_loaded(self) -> bool:
+        """Whether HA runs with a recorder; it is not a hard dependency."""
+        return "recorder" in self.hass.config.components
+
+    async def _async_write_pending_rows(self) -> None:
+        """Write rebuilt rows, forgetting them once the recorder has them."""
+        if not self._pending_rows or not self._recorder_loaded():
+            return
+        for serial, rows in self._pending_rows.items():
+            async_submit_rows(self.hass, serial, rows)
+        if await async_recorder_synced(self.hass):
+            self._pending_rows.clear()
+
+    async def _async_rebuild(
+        self, serial: str, new_sessions: list[Session], prior: list[Session]
+    ) -> bool:
+        """Prepare rows merging ``new_sessions`` into already written hours.
+
+        The recorder upserts by hour and never recalculates later rows, so all
+        rows from the earliest affected hour on are replaced. Returns False if
+        the existing rows cannot be read reliably right now.
+        """
+        try:
+            if not await async_recorder_synced(self.hass):
+                _LOGGER.warning(
+                    "Recorder is busy; importing late sessions for %s at a later poll",
+                    serial,
+                )
+                return False
+            rows = await async_get_rows(self.hass, serial)
+        except Exception:  # noqa: BLE001
+            # Raising here would lose sessions already processed this cycle for
+            # other chargers. Nothing is marked as seen, so this one is retried.
+            _LOGGER.warning(
+                "Reading statistics for %s failed; importing its late sessions "
+                "at a later poll",
+                serial,
+                exc_info=True,
+            )
+            return False
+        new_ids = {s.session_id for s in new_sessions}
+        merged = merge_rows(
+            rows,
+            new_sessions,
+            [s for s in prior if s.session_id not in new_ids],
+            self._last_written_hour[serial],
+            self._running_total.get(serial, 0.0),
+        )
+        self._pending_rows[serial] = merged
+        self._running_total[serial] = merged[-1].total
+        return True
+
     async def _async_update_data(self) -> dict[str, list[Session]]:
         if not self._loaded:
             await self.async_load()
@@ -856,7 +1048,7 @@ class RatioHistoryCoordinator(
         # So fetching is fully separated from processing: the only in-memory
         # write in this loop is the recorder seeding below, which is derived
         # from the recorder alone (never from anything fetched this cycle).
-        fetch_results: dict[str, tuple[list[Session], int | None]] = {}
+        fetch_results: dict[str, list[Session]] = {}
 
         for serial in serials:
             # Seed before computing the fetch window, so the window itself is
@@ -867,7 +1059,6 @@ class RatioHistoryCoordinator(
             # here in the fetch phase even if a later serial's fetch fails
             # this cycle: it is derived straight from the recorder, not from
             # anything fetched this cycle, and idempotent to repeat.
-            seeded_hour_ts: int | None = None
             if (
                 serial not in self._running_total
                 and serial not in self._last_imported_end_time
@@ -883,12 +1074,13 @@ class RatioHistoryCoordinator(
                 # and must still propagate.
                 last = (
                     await async_get_last_statistic(self.hass, serial)
-                    if "recorder" in self.hass.config.components
+                    if self._recorder_loaded()
                     else None
                 )
                 if last is not None:
                     self._running_total[serial] = last.total
-                    seeded_hour_ts = last.start_ts
+                    self._seeded_hour[serial] = last.start_ts
+                    self._last_written_hour[serial] = last.start_ts
                     # _begin_time_for subtracts HISTORY_OVERLAP_SECONDS, so add
                     # it back to land exactly on the hour after the last row.
                     self._last_imported_end_time[serial] = (
@@ -907,8 +1099,13 @@ class RatioHistoryCoordinator(
             except RatioAuthError as err:
                 raise ConfigEntryAuthFailed(str(err)) from err
             except RatioRateLimitError as err:
-                raise UpdateFailed(f"rate limited; backing off: {err}") from err
+                delay = self._backoff.grow()
+                self.update_interval = timedelta(seconds=delay)
+                raise UpdateFailed(
+                    f"rate limited; backing off for {delay} s: {err}"
+                ) from err
             except (RatioConnectionError, RatioApiError) as err:
+                self._reset_backoff()
                 # Issue #88: grace a transient failure for one whole cycle,
                 # same as the main coordinator. Fetching and processing are
                 # split into two phases, so nothing fetched this cycle has
@@ -918,13 +1115,23 @@ class RatioHistoryCoordinator(
                     return self.data
                 raise UpdateFailed(str(err)) from err
 
-            fetch_results[serial] = (fetched, seeded_hour_ts)
+            fetch_results[serial] = fetched
+
+        self._reset_backoff()
 
         # Phase 2: process every successfully fetched serial. Reaching this
-        # point means every serial's fetch above succeeded.
-        result: dict[str, list[Session]] = {}
+        # point means every serial's fetch above succeeded. Start from what is
+        # known, so a charger missing from the overview for a while keeps its
+        # sessions. (self.data is None on the first refresh after a restart.)
+        result = dict(self.data or self._persisted_sessions)
+        # Left over from a crash or a busy recorder; must precede anything new.
+        await self._async_write_pending_rows()
 
-        for serial, (fetched, seeded_hour_ts) in fetch_results.items():
+        for serial, fetched in fetch_results.items():
+            prior = result.setdefault(serial, [])
+            if serial in self._pending_rows and self._recorder_loaded():
+                continue  # Still not written; the same window is fetched again.
+
             seen = set(self._seen_ids.get(serial, []))
             new_sessions: list[Session] = []
             for s in fetched:
@@ -938,10 +1145,11 @@ class RatioHistoryCoordinator(
             # below, so a dropped session is never reconsidered.
             new_ids = [s.session_id for s in new_sessions]
 
+            seeded_hour_ts = self._seeded_hour.get(serial)
             if seeded_hour_ts is not None:
                 # Belt and braces, independent of the cursor arithmetic above:
                 # never write into an hour the recorder already has a row for.
-                # Local to this poll only.
+                # Only for the first poll processed after the seeding.
                 new_sessions = [
                     s
                     for s in new_sessions
@@ -949,15 +1157,31 @@ class RatioHistoryCoordinator(
                 ]
 
             if new_sessions:
-                # Import statistics for the newly observed sessions in chronological order.
-                # The store value is used verbatim -- the recorder is consulted
-                # only by the seeding above, and the two are never combined.
-                self._running_total[serial] = await async_import_sessions(
-                    self.hass,
-                    serial,
-                    new_sessions,
-                    self._running_total.get(serial, 0.0),
-                )
+                hours = [
+                    floor_hour_ts(begin)
+                    for s in new_sessions
+                    if (begin := _session_begin(s))
+                ]
+                last_hour = self._last_written_hour.get(serial)
+                if (
+                    hours
+                    and last_hour is not None
+                    and min(hours) <= last_hour
+                    and self._recorder_loaded()
+                ):
+                    if not await self._async_rebuild(serial, new_sessions, prior):
+                        continue
+                else:
+                    # Append in chronological order. The store value is used
+                    # verbatim, without consulting the recorder.
+                    self._running_total[serial] = await async_import_sessions(
+                        self.hass,
+                        serial,
+                        new_sessions,
+                        self._running_total.get(serial, 0.0),
+                    )
+                if hours:
+                    self._last_written_hour[serial] = max(*hours, last_hour or 0)
                 # Anchor the cursor to the latest actual session end. We never
                 # advance past data we've imported — see issue #26: an empty
                 # poll during a long charging session must not shrink the next
@@ -986,6 +1210,8 @@ class RatioHistoryCoordinator(
                 # cannot reintroduce the issue #26 cursor-drift bug.
                 self._empty_poll_watermark[serial] = now_ts
 
+            self._seeded_hour.pop(serial, None)
+
             # Cap dedup IDs (FIFO).
             id_list = list(self._seen_ids.get(serial, []))
             id_list.extend(new_ids)
@@ -994,10 +1220,6 @@ class RatioHistoryCoordinator(
             self._seen_ids[serial] = id_list
 
             # Surface the most recent N sessions to consumers (sorted asc).
-            # Fall back to persisted sessions on first refresh after restart
-            # (self.data is None until the coordinator has completed at least
-            # one successful update).
-            prior = (self.data or self._persisted_sessions).get(serial, [])
             combined = prior + new_sessions
             # Deduplicate by session_id while preserving order.
             unique: dict[str, Session] = {}
@@ -1008,4 +1230,10 @@ class RatioHistoryCoordinator(
 
         self._note_success()
         await self._async_save(result)
+        await self._async_write_pending_rows()
         return result
+
+    @callback
+    def _reset_backoff(self) -> None:
+        self._backoff.reset()
+        self.update_interval = timedelta(seconds=self._backoff.seconds)

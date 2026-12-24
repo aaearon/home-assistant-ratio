@@ -44,11 +44,11 @@ One device per charger, with the following entities:
 | sensor | `last_session_energy`, `last_session_duration`, `last_session_started_at`, `last_session_ended_at`, `last_session_vehicle` | derived from most recent session in history |
 | binary_sensor | `vehicle_connected`, `charging`, `charge_session_active`, `charging_paused`, `error`, `charging_disabled` (with `reason` attribute), `charging_authorized`, `power_reduced_by_dso` | derived from `charger_status.indicators`. `charging` reports whether current is flowing (`chargingState in {Charging, ChargingWithVentilation, PausedByEVSE}`); `charge_session_active` ("Session active") reports the raw cloud `isChargeSessionActive` flag, which stays on through the post-stop VehicleDetected phase. On installs that pre-date this release the new sensor lands at `binary_sensor.ratio_<serial>_charging_2` because the slug is already taken; fresh installs get clean `_charging` / `_session_active` entity IDs. |
 | binary_sensor (diagnostic) | `firmware_update_available`, `firmware_update_allowed` | `charger_firmware_status` |
-| switch | `charging` | `start_charge` / `stop_charge`, gated on `is_charge_start_allowed` / `is_charge_stop_allowed` |
+| switch | `charging` | `start_charge` / `stop_charge`. Before skipping or refusing a command (from `is_charge_start_allowed` / `is_charge_stop_allowed`) the charger state is read again; for 60 s after a start or stop, and when that read fails, the command is simply sent |
 | select | `charge_mode` | `user_settings.charging_mode` (PUT via `set_user_settings`) |
 | select (config) | `start_mode` | `user_settings.start_mode` (PUT via `set_user_settings`, key `startMode`) — options come from the charger's reported `allowedValues`; see [Known limitations](#known-limitations) |
 | select (config) | `cable_settings` | `user_settings.cable_settings` (PUT via `set_user_settings`, key `cableSettings`) — options come from the charger's reported `allowedValues`; see [Known limitations](#known-limitations) |
-| select | `active_vehicle` | HA-side preference passed to the next `start_charge`, persisted across restarts |
+| select | `active_vehicle` | HA-side preference passed to the next `start_charge`, persisted across restarts. `None` clears it; a vehicle deleted from the account is no longer sent |
 | number | `sun_on_delay_minutes`, `sun_off_delay_minutes`, `pure_solar_starting_current`, `smart_solar_starting_current` | `solar_settings` (GET/PUT) |
 | number | `maximum_charging_current`, `minimum_charging_current` | `user_settings` (GET/PUT) |
 | button | `grant_upgrade_permission` | approves queued firmware update jobs |
@@ -66,7 +66,7 @@ One device per charger, with the following entities:
 | switch (config) | `ocpp_enabled` | `installerOcpp` settings — `enabled` field |
 | select (config) | `cpms` | `installerOcpp` settings — CPMS selection from operator list |
 | text (config) | `charge_point_identifier` | `installerOcpp` settings — writable OCPP CPID |
-| — | `ratio:energy_<serial>` (external statistic) | long-term energy statistics imported from session history via `import_session_history` |
+| — | `ratio:energy_<serial>` (external statistic) | long-term energy statistics, imported automatically from session history; `import_session_history` backfills an empty series |
 
 Polling interval defaults to **60 s** (one `chargers_overview()` call per cycle, regardless of how many chargers). A connection error or HTTP 5xx on that call is retried once after a short jittered delay; if it still fails and a previous poll succeeded, one graced cycle serves stale data instead of going unavailable — see [Unavailable is not the same as offline](#unavailable-is-not-the-same-as-offline).
 
@@ -83,7 +83,7 @@ Polling interval defaults to **60 s** (one `chargers_overview()` call per cycle,
 | `ratio.reconfigure_wifi` *(BLE only)* | `device_id` | `ssid`, `password?` | — |
 | `ratio.ble_probe` *(BLE only, diagnostic)* | `device_id` | — | `{serial, entry_id, local_name, candidates, chosen?, status, error?}` |
 
-Target a specific charger via Home Assistant's device picker (`device_id`). After any command, the coordinator triggers an immediate refresh.
+`start_charge`, `stop_charge` and `set_schedule` take one or more Ratio chargers (`device_id`, in `data:` or `target:`); an empty selection is an error. Charger commands and settings writes are confirmed by a refresh about 20 s later; `add_vehicle` and `remove_vehicle` request one at once. `import_session_history` reads times without an offset in Home Assistant's time zone.
 
 ## Bluetooth (optional)
 
@@ -111,7 +111,7 @@ The charger advertises as `RATIO_P<serial>` (e.g. `RATIO_P00000000013428`). Use 
 
 After pairing, HA shows a **"Discovered: Ratio Charger \<serial\>"** notification under **Settings → Devices & Services**. Click **Configure** to enable; per-phase sensors appear within ~45 s. Disable later via **Configure** on the integration. Per-charger **BLE poll period** (seconds, 1–60, default 3) is exposed in the same Configure dialog — leave at 3 s unless you have a reason to deviate.
 
-Only one BLE central can connect at a time — opening the Ratio mobile app preempts HA, and BLE entities show **unavailable** until the app releases the link (~45 s). If the bond is lost (factory reset, re-pair from phone), HA creates a **Repair issue** with re-bond instructions.
+Only one BLE central can connect at a time — opening the Ratio mobile app preempts HA, and BLE entities show **unavailable** until the app releases the link and HA reconnects (retries after failed or short connections back off to at most 60 s). If the bond is lost (factory reset, re-pair from phone), HA creates a **Repair issue** with re-bond instructions.
 
 ### Bluetooth proxies (ESPHome) — caveats
 
@@ -163,7 +163,7 @@ Third-party controllers — evcc, a Node-RED flow, a hand-written automation —
 
 ### Charge mode is the primary control
 
-`select.<charger>_charge_mode` picks the charger's own control strategy. Its options come from the charger's reported `allowedValues`; the hardcoded `Smart` / `SmartSolar` / `PureSolar` list (`custom_components/ratio/select.py:38`) is only a fallback for when the cloud omits them.
+`select.<charger>_charge_mode` picks the charger's own control strategy. Its options come from the charger's reported `allowedValues`; the hardcoded `Smart` / `SmartSolar` / `PureSolar` list is only a fallback for when the cloud omits them.
 
 The vendor's own descriptions of the modes are the only authoritative statement of what they do. Quoted verbatim from the decompiled app, `nl.ratio.ev.charger/resources/res/values/strings.xml:95-102`:
 
@@ -182,9 +182,9 @@ What that establishes: in `SmartSolar` and `PureSolar` the charger runs its own 
 
 ### Read the current range from the entity
 
-The current-limit numbers accept whole amps only, within the range the charger reports through `lowerLimit`/`upperLimit`. Read `min` and `max` from the entity's attributes; do not hard-code them. The `6.0`–`32.0` class constants in `custom_components/ratio/number.py` are display scaffolding so the frontend slider has two floats to render — they are explicitly **not** charger limits and the write path never validates against them (`number.py:140-148`, `_display_bound` at `number.py:196-209`). The reference charger reports **6–16 A**, not 6–32.
+The current-limit numbers accept whole amps only, within the range the charger reports through `lowerLimit`/`upperLimit`. Read `min` and `max` from the entity's attributes; do not hard-code them. The `6.0`–`32.0` class constants in `custom_components/ratio/number.py` are display scaffolding so the frontend slider has two floats to render — they are explicitly **not** charger limits and the write path never validates against them. The reference charger reports **6–16 A**, not 6–32.
 
-`step` is different: it is **not** charger-reported. The integration hardcodes `1.0` (`number.py:100`, assigned in `__init__` at `number.py:119`, overridden by no subclass and never read from the charger's descriptor). Whole amps are enforced independently of it, by `_validate` rejecting any non-integer value (`number.py:247`). Rely on whole amps by all means, but do not read `step` as evidence of what the charger said.
+`step` is different: it is **not** charger-reported. The integration hardcodes `1.0`, overridden by no subclass and never read from the charger's descriptor. Whole amps are enforced independently of it, by `_validate` rejecting any non-integer value. Rely on whole amps by all means, but do not read `step` as evidence of what the charger said.
 
 A write outside the reported range, or while the bounds are unknown, is refused rather than clamped — see [Cloud write contract](#cloud-write-contract).
 
@@ -208,8 +208,8 @@ Measurements from users who have run that are welcome — please open an issue.
 
 The cloud locks settings **selectively**, field by field, and the integration mirrors that per entity. Confirmed live: in a single GET cycle on one charger, `cpms` and `chargePointIdentifier` were locked (`isChangeAllowed: false`) while `chargingMode`, `startMode` and `cableSettings` were all writable.
 
-- `select.charge_mode` goes unavailable on `chargingMode.isChangeAllowed: false` (`custom_components/ratio/select.py:131-150`). `select.cpms`, `text.charge_point_identifier` and `switch.ocpp_enabled` do the same on their own flags.
-- A number goes unavailable whenever its charger-reported bounds are unknown (`number.py:166-187`): an entity whose writes cannot be validated must not present itself as writable.
+- `select.charge_mode` goes unavailable on `chargingMode.isChangeAllowed: false`. `select.cpms`, `text.charge_point_identifier` and `switch.ocpp_enabled` do the same on their own flags.
+- A number goes unavailable whenever its charger-reported bounds are unknown, or the charger reports `isChangeAllowed: false` for it: an entity whose writes cannot be applied must not present itself as writable.
 
 A controller must therefore not treat one unavailable entity as "the charger is down". Check the entity you actually need, and use the binary sensors for connectivity.
 
@@ -217,9 +217,9 @@ A transient `chargers_overview()` failure is a separate case from a locked field
 
 ### Write and confirm timing
 
-A write takes roughly 3–6 s to become visible to a subsequent read, so the integration defers its confirming refresh by `POST_WRITE_SETTLE_SECONDS` (10 s) rather than reading back a stale value; regular polling is every 60 s. A controller ticking faster than 10 s, re-arming the deferred refresh on every tick, produces no post-write refreshes at all. See [Stale or missing data](#stale-or-missing-data).
+A write takes roughly 5–17 s to become visible to a subsequent read, so the integration defers its confirming refresh by `POST_WRITE_SETTLE_SECONDS` (20 s) rather than reading back a stale value; regular polling is every 60 s. Each write sent re-arms that timer, so a controller writing a *new* value more often than every 20 s gets no post-write refresh until it pauses. See [Stale or missing data](#stale-or-missing-data).
 
-Related: a write that requests the value the entity already reports is suppressed and never sent to the cloud (#66). That matters to any controller that rewrites its target every cycle — it costs no cloud traffic, and it triggers no confirmation refresh either. The [Cloud write contract](#cloud-write-contract) covers the write path in full.
+Related: a number write that requests the value the entity already reports (#66), or repeats a write the cloud has accepted but not yet shown (up to 60 s), is suppressed and never sent to the cloud. That matters to any controller that rewrites its target every cycle — it costs no cloud traffic, and it triggers no confirmation refresh either. The [Cloud write contract](#cloud-write-contract) covers the write path in full.
 
 ## How it works
 
@@ -250,28 +250,30 @@ Related: a write that requests the value the entity already reports is suppresse
               (atomic write, mode 0600)
 ```
 
-- One `DataUpdateCoordinator` per config entry (account). All entities for all chargers under that account share it. Each poll calls `chargers_overview()` plus per-charger `user_settings`, `solar_settings`, `diagnostics`, and `ocpp_settings` in parallel; CPMS options are refreshed every 10th tick (~10 min). Entities select their slice from the aggregated `RatioData` snapshot. On a graced cycle (#88) that snapshot is the previous poll's data, unchanged, with `last_update_stale = True` set on the coordinator; a graced state-poll cycle carries no fresh read of charger state, so it does not clear the number entities' post-write suppression guard (#69).
-- A second `RatioHistoryCoordinator`, also per config entry, polls `session_history()` every 5 minutes to feed `ratio:energy_<serial>` statistics and the last-session sensors. It shares the same retry-once-then-grace-once behaviour (#88), but grace is a whole-update decision: if any one charger's fetch fails transiently (after its own retry), the entire cycle returns the previous cached sessions dict unchanged for every charger, rather than saving a partial update for the chargers that did succeed.
+- One `DataUpdateCoordinator` per config entry (account). All entities for all chargers under that account share it. Each poll calls `chargers_overview()` plus `vehicles()` and per-charger `user_settings`, `solar_settings`, `diagnostics`, and `ocpp_settings` in parallel; CPMS options are refreshed at most every 10 minutes. A failed secondary fetch keeps its previous value, and while those are backing off after a rate limit only the overview is polled. Entities select their slice from the aggregated `RatioData` snapshot. On a graced cycle (#88) that snapshot is the previous poll's data, unchanged, with `last_update_stale = True` set on the coordinator; such a cycle carries no fresh read, so it does not confirm a pending number write (#69). A charger is forgotten (stored settings and preferred vehicle) only after 10 consecutive non-empty overviews without it.
+- A second `RatioHistoryCoordinator`, also per config entry, polls `session_history()` every 5 minutes (less often while rate limited) to feed `ratio:energy_<serial>` statistics and the last-session sensors. A session that arrives for an hour at or before the last one written is merged in and the later cumulative sums are recalculated. It shares the same retry-once-then-grace-once behaviour (#88), but grace is a whole-update decision: if any one charger's fetch fails transiently (after its own retry), the entire cycle returns the previous cached sessions dict unchanged for every charger, rather than saving a partial update for the chargers that did succeed.
 - Token storage uses `aioratio.JsonFileTokenStore` rooted at `hass.config.path(".storage/ratio_<entry_id>.tokens")`. The Cognito DeviceKey/DeviceGroupKey/DevicePassword are persisted alongside the access/refresh tokens so subsequent restarts use the DEVICE_SRP_AUTH fast-path without re-prompting.
-- On `RatioAuthError` during initial login or coordinator refresh, HA raises `ConfigEntryAuthFailed`, triggers reauth, and prompts for a new password. If setup fails after the client has connected, the client session is cleaned up before re-raising.
+- On `RatioAuthError` during initial login, the overview poll or the history poll, HA triggers reauth and prompts for a new password. A rejection from a settings, vehicle, diagnostics or OCPP fetch keeps the previous value instead, and a rejected command raises an error and schedules a refresh that re-checks the credentials. If setup fails after the client has connected, the client session is cleaned up before re-raising.
 
 ## Known limitations
 
-- **Cloud sensor coverage is bounded by the API.** Per-phase voltage and current are not exposed by `chargers_overview` and are only available when [Bluetooth is enabled](#bluetooth-optional). `actual_charging_power` (W) is available from the cloud. Session/total energy is not exposed by the cloud API.
+- **Cloud sensor coverage is bounded by the API.** Per-phase voltage and current are not exposed by `chargers_overview` and are only available when [Bluetooth is enabled](#bluetooth-optional). `actual_charging_power` (W) is available from the cloud. Live session or total energy is not exposed by the cloud API; energy arrives only as a total per completed session, in the session history.
 - **`charge_mode` allowed values fall back to a hardcoded list** (`Smart`, `SmartSolar`, `PureSolar`) when the cloud omits `allowedValues`. If Ratio adds modes the fallback will need updating.
 - **A `start_mode` write is invisible until another setting is written — a Ratio cloud defect.** The write is accepted and persists correctly, but no subsequent `GET` reflects it until some other `userSettings` key is written, at which point the new value appears. Confirmed by measurement: 60 s of forced refreshes still returned the old value, and a single write to `cable_settings` revealed it immediately. **The vendor's own app has the same defect** — changing start mode there, force-closing and reopening shows the old value too, and that write was likewise still pending, revealed by the same flush. So `select.<charger>_start_mode` will report success and then display the old value indefinitely. Nothing in this integration can fix that: there is no read that returns the truth, so no amount of refresh tuning helps. Your change *has* taken effect. The integration deliberately does not fake the value, so that a write the cloud genuinely rejects stays visible as a failure. See [#80](https://github.com/aaearon/home-assistant-ratio/issues/80).
 - **`start_mode` and `cable_settings` options are exposed, not characterised.** Both selects offer exactly the values the charger reports in `allowedValues` and nothing more — there is no fallback list, so if the cloud omits `allowedValues` the select has no options. What the options actually *do* has not been verified: for `cable_settings`, the difference between `LockWhenCarConnected`, `LockAutomatically` and `LockAlways` is uncharacterised, and `LockAlways` in particular has not been observed in effect — it is offered because the charger says it is allowed, not because we know it keeps the cable locked. Likewise `start_mode`'s `Manual`: writing it was confirmed to persist, but the behavioural difference from `Auto` (and how it interacts with the `charging` switch and `start_charge`) has not been established. Treat both as write-and-observe.
 - **Password storage**: stored in HA config entry data and persisted in `.storage/core.config_entries` like other config entry data. It does not use `secrets.yaml`, and protection relies on Home Assistant host security rather than separate encryption in this integration.
 - **Account-level services require a single config entry.** `add_vehicle`, `remove_vehicle`, and `import_session_history` raise an error if multiple Ratio config entries exist, since they operate on the account level and there is no device picker to disambiguate.
-- **Rate limiting**: The Ratio cloud API enforces rate limits. The integration handles 429 responses with automatic backoff, but aggressive polling or frequent command calls may trigger temporary throttling.
+- **Rate limiting**: The Ratio cloud API enforces rate limits. The integration backs off after a 429 (see [Rate limiting](#rate-limiting)), but aggressive polling or frequent command calls may trigger temporary throttling.
 - **Changing the maximum charging current can silently lower the smart-solar starting current.** The charger derives `smartSolarStartingCurrent`'s own `upperLimit` from `maximumChargingCurrent`, so lowering the maximum tightens that bound and clamps the smart-solar value into it: a `maximumChargingCurrent` write of 16 → 15 A drops `smartSolarStartingCurrent` from 16 to 15 A *and* moves its reported `upperLimit` from 16 to 15. Raising the maximum again reopens the bound but does **not** restore the clamped value. The cascade happens in the Ratio cloud and cannot be prevented from HA. It is triggered by a *change*, not by the PUT itself — re-writing the maximum's current value moves nothing. If you rely on a specific smart-solar starting current, write it explicitly after changing the maximum charging current.
-- **A stale cache can suppress a needed write.** Writes that request the value the entity already reports are not sent to the cloud (#66). The coordinator carries `user_settings` / `solar_settings` forward per-charger when their fetch fails, and those failures are only debug-logged, so if a setting is changed in the Ratio app while HA's fetch for that document is failing, HA keeps reporting the old value and will silently suppress a `number.set_value` requesting it — returning success without correcting the charger. There is no `force` escape hatch, no time bound on the cache, and no freshness flag; the next successful refresh clears the condition. Note this is **weaker** than the equivalent guard on the `charging` switch, which suppresses against the charger overview and goes *unavailable* when that overview is absent — its state is fresh or absent, never silently stale. The number entities have no such protection.
+- **A stale cache can suppress a needed number write.** A `number.set_value` requesting the value the entity already reports is not sent (#66). If a settings fetch keeps failing, HA carries the old document forward (those failures are only debug-logged, rate limits aside), so after a change in the Ratio app a request matching the old value returns success without correcting the charger. There is no `force` escape hatch and no time bound on that cache; the next successful refresh clears it. Similarly, if the app changes a number within 60 s of an HA write the cloud has not yet confirmed, repeating the HA value in that window is suppressed. The `charging` switch is not affected: it reads the charger again before skipping a command.
 - **DSO power reduction is read-only.** The `power_reduced_by_dso` binary sensor reflects whether the Distribution System Operator has reduced available power, but this cannot be controlled from HA — it is set by the DSO via the charger's smart grid interface.
-- **`import_session_history` only accepts a backfill into an empty statistic series.** The service raises `ServiceValidationError` if `begin_time` predates the history-import baseline (latest imported session timestamp, advanced by the live polling coordinator) for any charger, *or* if that charger already has any external energy statistics recorded at all — regardless of where the requested window falls relative to them. The recorder overwrites rows by `(metadata_id, start)` without recalculating later rows, so there is no safe way to insert into a series that already has data; manual backfill is only for charging history that predates the integration's first successful poll. **Re-adding the integration does not reset this.** The statistic id (`ratio:energy_<serial>`) is derived from the charger serial number, not the config entry, so the recorder series survives a remove-and-re-add. The live polling coordinator reads that series back on its first poll after a re-add: it resumes the running total from the recorder's last row instead of restarting at 0, starts its fetch window at the hour after that row instead of re-running the 30-day backfill, and discards any session that would land in an hour the recorder has already written.
+- **`import_session_history` only accepts a backfill into an empty statistic series.** The service raises `ServiceValidationError` if `begin_time` predates the history-import baseline (latest imported session timestamp, advanced by the live polling coordinator) for any charger, *or* if that charger already has any external energy statistics recorded at all — regardless of where the requested window falls relative to them. The recorder overwrites rows by `(metadata_id, start)` without recalculating later rows, so the manual service does not insert into a series that already has data; manual backfill is only for charging history that predates the integration's first successful poll. **Re-adding the integration does not reset this.** The statistic id (`ratio:energy_<serial>`) is derived from the charger serial number, not the config entry, so the recorder series survives a remove-and-re-add. The live polling coordinator reads that series back on its first poll after a re-add: it resumes the running total from the recorder's last row instead of restarting at 0, starts its fetch window at the hour after that row instead of re-running the 30-day backfill, and on that first poll discards any session that would land in an hour the recorder has already written. Later late sessions are merged.
+- **Energy is booked to the hour a session started.** The cloud gives only one energy total per session, so for long sessions the hourly and daily figures, and any time-of-use costs built on them, are unreliable; totals are right.
+- **A very late session can be missed.** Polls look back only 1 hour before the end of the last imported session, so a session the cloud publishes long after a newer one has ended may never be fetched.
 
 ## Diagnostics
 
-`Settings → Devices & Services → Ratio EV Charging → ⋮ → Download diagnostics`. The dump redacts: email, password, all tokens, device key/group/password, charger serial numbers, license plates, CPMS URLs, charge point identifiers, WiFi SSIDs, and IP addresses.
+`Settings → Devices & Services → Ratio EV Charging → ⋮ → Download diagnostics`. The dump redacts: email, password, all tokens, device key/group/password, charger serial numbers, license plates, vehicle names and IDs, OCPP operator names, CPMS URLs, charge point identifiers, WiFi SSIDs, and IP addresses.
 
 ## Troubleshooting
 
@@ -283,17 +285,17 @@ Related: a write that requests the value the entity already reports is suppresse
 ### Stale or missing data
 
 - Entities showing "unavailable": the charger may be offline or the Ratio cloud may be unreachable. Check your charger's internet connection. A single transient cloud failure is retried and, if data exists from a prior poll, graced for one cycle (a `WARNING` in the logs, no unavailable entities) — you'll only see `unavailable` after two consecutive failing cycles (#88).
-- Settings not updating: the integration polls every 60 seconds. If you changed a setting via the Ratio app, wait up to a minute for HA to reflect it.
+- Settings not updating: the integration polls every 60 seconds. If you changed a setting via the Ratio app, wait up to a minute for HA to reflect it (longer while [rate limited](#rate-limiting)).
 - After a restart, entities may briefly show "unknown" until the first poll completes.
-- Settings changed **from Home Assistant** take about 10 seconds to show their confirmed value. The cloud needs a few seconds to make a write visible to a subsequent read, so the post-write refresh is deliberately deferred (`POST_WRITE_SETTLE_SECONDS`) rather than reading back stale data.
+- Settings changed **from Home Assistant** take about 20 seconds to show their confirmed value. The cloud needs 5–17 s to make a write visible to a subsequent read, so the post-write refresh is deliberately deferred (`POST_WRITE_SETTLE_SECONDS`) rather than reading back stale data.
 
 ### Rate limiting
 
-The Ratio cloud API enforces rate limits. If the integration hits a rate limit, the coordinator backs off automatically using HA's built-in exponential backoff. You'll see `rate limited; backing off` in the logs. Normal polling resumes once the limit window resets.
+The Ratio cloud API enforces rate limits, and the integration backs off on its own. A limited overview poll is retried after 120, 240, 480, then every 900 s; a limited history poll after 600, 1200, 2400, then every 3600 s. You'll see `rate limited; backing off for N s` in the logs. If only the settings, vehicle, diagnostics or OCPP fetches are limited, the overview keeps polling every 60 s, the other values are kept as they were and retried with a growing delay (up to 900 s). Normal polling resumes after a successful poll.
 
 ### Cloud connectivity
 
-The integration requires an active internet connection to communicate with the Ratio cloud. It does not support local-only operation. If the Ratio cloud is down, all entities will become unavailable until connectivity is restored.
+The integration requires an active internet connection to communicate with the Ratio cloud. It does not support local-only operation. If the Ratio cloud is down, all cloud-backed entities will become unavailable until connectivity is restored.
 
 ### Debug logging
 
@@ -360,7 +362,8 @@ write fail at the cloud: `select.charge_mode` on
 `chargingMode.isChangeAllowed`, `select.cpms` and
 `text.charge_point_identifier` on their `OcppFieldStatus`, and
 `switch.ocpp_enabled` likewise. Home Assistant filters unavailable entities out
-of `entity_service_call`, so the gate is what actually blocks the write. A
+of `entity_service_call`, so the gate is what actually blocks the write. The
+other selects and the numbers follow the same rule. A
 *missing* settings document is never treated as a lock — only an explicit
 `false` — and `aioratio` defaults the flag to `True` when the key is absent, so
 a charger that omits it stays controllable.
@@ -381,9 +384,9 @@ display fallbacks before the integration sees the call, so leaving an
 unwritable entity available produced two different errors for the same state
 depending on where the requested value fell.
 
-Writes are not immediately readable. A PUT takes roughly 3-6 seconds to become
+Writes are not immediately readable. A PUT takes roughly 5-17 seconds to become
 visible to a subsequent GET, so a command does not refresh inline; it arms a
-one-shot settle timer (`POST_WRITE_SETTLE_SECONDS`, 10 s) and returns. An
+one-shot settle timer (`POST_WRITE_SETTLE_SECONDS`, 20 s) and returns. An
 inline refresh lands inside the propagation window, caches the pre-write
 values, and leaves them on screen until the next 60 s poll.
 
@@ -391,7 +394,7 @@ The settle timer is deliberately **not** HA's request-refresh debouncer, which
 fails this job in two independent ways. Non-immediate, it anchors its timer to
 the *first* call of a burst — `Debouncer._async_schedule_or_call_now` only
 flips `_execute_at_end_of_timer` when a timer already exists and never
-reschedules — so writes at t=0 and t=9 would refresh at t=10, one second after
+reschedules — so writes at t=0 and t=19 would refresh at t=20, one second after
 the second write. And `DataUpdateCoordinator._async_refresh` calls
 `self._debounced_refresh.async_cancel()`, so any ordinary 60 s poll landing
 inside the settle window would swallow the confirming read entirely. The
@@ -411,24 +414,22 @@ post-write refresh must re-read *all* settings documents rather than only the
 one written, and why no optimistic state is set for the cascaded value: the
 write path knows the new bound only once the refresh reports it.
 
-A write asking for the value the entity already holds is suppressed before it
-reaches the cloud (#66). The comparison is against the *validated int*, and it
-runs strictly after `_validate()`, so an out-of-range or non-integral request
-is still reported as invalid rather than silently swallowed by matching the
-cache. Two sources feed it, in order:
+A number write asking for the value the entity already holds is suppressed
+before it reaches the cloud (#66). The comparison is against the *validated
+int*, and it runs strictly after `_validate()`, so an out-of-range or
+non-integral request is still reported as invalid rather than silently
+swallowed by matching the cache. Writes to one entity are serialised. Two
+sources feed the comparison, in order:
 
-1. A **pending target** — the value of the last successful PUT. While one
-   exists the cache is known-stale and is not consulted at all (cache 16 plus a
-   pending 20 makes a request for 16 a real change). It is cleared on the next
-   *non-stale* coordinator update, whatever that update reports: suppression
-   is therefore bounded to at most one *real* refresh cycle, and a write that
-   never landed server-side is retried rather than suppressed forever. A
-   graced cycle (#88, `last_update_stale`) preserves it instead, since it
-   carries no fresh read of the charger state. Without it the
-   headline case stays broken — a PUT takes 3-6 s to become readable and the
-   confirming refresh waits 10 s, so a controller re-asserting its target
-   faster than that would PUT on every tick while the cache still held the old
-   value.
+1. A **pending target** — the value of the last PUT, until the cloud confirms
+   it. While one exists the cache is known-stale and is not consulted (cache 16
+   plus a pending 20 makes a request for 16 a real change). Only a repeat of a
+   target whose PUT succeeded is suppressed, and for at most 60 s
+   (`WRITE_PENDING_SECONDS`) from the end of the PUT. A fresh read reporting the
+   target clears it, unless the entity held or requested that value before
+   (16 -> 20 -> 16), when only the time limit can tell. After the limit the next
+   request is sent, and the next fresh read clears the pending target. A graced
+   cycle (#88) or a failed settings fetch is not a fresh read.
 2. The **cached value**, when it is a finite number equal to the request.
    `_bounds()` checks the finiteness of the *limits*, not of the value, so an
    available entity can hold `NaN`; a `NaN`, a missing, or a non-integral

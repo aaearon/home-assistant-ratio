@@ -3,24 +3,29 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import voluptuous as vol
+from aioratio.exceptions import RatioAuthError
 from aioratio.models import Vehicle
 from aioratio.models.history import Session, SessionHistoryPage, TimeData
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
+from homeassistant.util.yaml import load_yaml_dict
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.ratio import services as services_module
 from custom_components.ratio.const import (
     DOMAIN,
     SERVICE_ADD_VEHICLE,
     SERVICE_IMPORT_SESSION_HISTORY,
     SERVICE_REMOVE_VEHICLE,
 )
+from custom_components.ratio.coordinator import FORGET_CHARGER_POLLS
 from custom_components.ratio.services import (
     SET_SCHEDULE_SCHEMA,
     _resolve_serials,
@@ -500,7 +505,7 @@ async def test_remove_vehicle_refresh_prunes_disconnected_charger_prefs(
     setup_integration: MockConfigEntry,
     mock_ratio_client: MagicMock,
 ) -> None:
-    """Refreshing the coordinator should drop preferred_vehicle entries for chargers no longer reported."""
+    """A charger missing from enough overviews loses its preferred_vehicle entry."""
     from aioratio.models import ChargerOverview
 
     entry = setup_integration
@@ -513,6 +518,10 @@ async def test_remove_vehicle_refresh_prunes_disconnected_charger_prefs(
         "SN001": "v-keep",
         "SN_GONE": "v-orphan",
     }
+
+    for _ in range(FORGET_CHARGER_POLLS - 1):
+        await coordinator.async_refresh()
+    assert coordinator.preferred_vehicle == {"SN001": "v-keep", "SN_GONE": "v-orphan"}
 
     await coordinator.async_refresh()
 
@@ -731,6 +740,9 @@ async def test_start_charge_uses_preferred_vehicle(
     entry = setup_integration
     client = mock_ratio_client.return_value
     coordinator = entry.runtime_data.coordinator
+    # The vehicle must exist on the account, or it counts as deleted.
+    client.vehicles.return_value = [Vehicle(vehicle_id="pref-v1")]
+    await coordinator.async_refresh()
     coordinator.preferred_vehicle["SN-PREF"] = "pref-v1"
 
     device = device_registry.async_get_or_create(
@@ -748,6 +760,26 @@ async def test_start_charge_uses_preferred_vehicle(
     client.start_charge.assert_awaited_once()
     _, kwargs = client.start_charge.await_args
     assert kwargs.get("vehicle_id") == "pref-v1"
+
+
+async def test_start_charge_omits_deleted_preferred_vehicle(
+    hass: HomeAssistant,
+    device_registry: dr.DeviceRegistry,
+    setup_integration: MockConfigEntry,
+    mock_ratio_client: MagicMock,
+) -> None:
+    client = mock_ratio_client.return_value
+    coordinator = setup_integration.runtime_data.coordinator
+    client.vehicles.return_value = [Vehicle(vehicle_id="other")]
+    await coordinator.async_refresh()
+    coordinator.preferred_vehicle["SN-GONE"] = "gone"
+    device_id = _add_charger(device_registry, setup_integration, "SN-GONE")
+
+    await hass.services.async_call(
+        DOMAIN, "start_charge", {"device_id": device_id}, blocking=True
+    )
+
+    assert client.start_charge.await_args.kwargs == {}
 
 
 @pytest.mark.asyncio
@@ -1059,3 +1091,196 @@ def test_require_single_device_rejects_empty_list() -> None:
 
     with pytest.raises(ServiceValidationError):
         _require_single_device([], "ratio.reconfigure_wifi")
+
+
+# ---------------------------------------------------------------------------
+# Charge commands go through the coordinator contract.
+# ---------------------------------------------------------------------------
+
+
+def _add_charger(
+    device_registry: dr.DeviceRegistry, entry: MockConfigEntry, serial: str
+) -> str:
+    return device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, serial)}
+    ).id
+
+
+@pytest.mark.parametrize(
+    ("service", "explicit", "preferred", "start", "sent"),
+    [
+        ("start_charge", "v-call", "v-pref", True, "v-call"),
+        ("start_charge", None, "v-pref", True, "v-pref"),
+        ("start_charge", None, None, True, None),
+        ("stop_charge", None, "v-pref", False, None),
+    ],
+)
+async def test_charge_services_use_coordinator_charge_command(
+    hass: HomeAssistant,
+    device_registry: dr.DeviceRegistry,
+    setup_integration: MockConfigEntry,
+    service: str,
+    explicit: str | None,
+    preferred: str | None,
+    start: bool,
+    sent: str | None,
+) -> None:
+    coordinator = setup_integration.runtime_data.coordinator
+    device_id = _add_charger(device_registry, setup_integration, "SN-CMD")
+    data = {"device_id": device_id}
+    if explicit:
+        data["vehicle_id"] = explicit
+
+    with (
+        patch.object(coordinator, "async_charge_command", new=AsyncMock()) as cmd,
+        patch.object(coordinator, "start_vehicle_id", return_value=preferred),
+    ):
+        await hass.services.async_call(DOMAIN, service, data, blocking=True)
+
+    cmd.assert_awaited_once()
+    assert cmd.await_args.args == ("SN-CMD",)
+    assert cmd.await_args.kwargs["start"] is start
+    assert cmd.await_args.kwargs.get("vehicle_id") == sent
+
+
+# ---------------------------------------------------------------------------
+# device_id targeting
+# ---------------------------------------------------------------------------
+
+_DEVICE_SERVICES = [
+    ("start_charge", "start_charge", {}),
+    ("stop_charge", "stop_charge", {}),
+    (
+        "set_schedule",
+        "set_charge_schedule",
+        {"slots": [{"start": "01:00", "end": "02:00", "days": ["mon"]}]},
+    ),
+]
+
+
+@pytest.mark.parametrize(("service", "method", "extra"), _DEVICE_SERVICES)
+@pytest.mark.parametrize("via", ["target", "data"])
+async def test_device_id_via_target_or_data(
+    hass: HomeAssistant,
+    device_registry: dr.DeviceRegistry,
+    setup_integration: MockConfigEntry,
+    mock_ratio_client: MagicMock,
+    service: str,
+    method: str,
+    extra: dict,
+    via: str,
+) -> None:
+    """Automations written with either form keep working."""
+    device_id = _add_charger(device_registry, setup_integration, "SN-T")
+    kwargs: dict = {"blocking": True}
+    data = dict(extra)
+    if via == "target":
+        kwargs["target"] = {"device_id": device_id}
+    else:
+        data["device_id"] = device_id
+
+    await hass.services.async_call(DOMAIN, service, data, **kwargs)
+
+    getattr(mock_ratio_client.return_value, method).assert_awaited_once()
+
+
+@pytest.mark.parametrize(("service", "method", "extra"), _DEVICE_SERVICES)
+async def test_empty_device_list_is_rejected(
+    hass: HomeAssistant,
+    setup_integration: MockConfigEntry,
+    mock_ratio_client: MagicMock,
+    service: str,
+    method: str,
+    extra: dict,
+) -> None:
+    with pytest.raises(ServiceValidationError) as err:
+        await hass.services.async_call(
+            DOMAIN, service, {**extra, "device_id": []}, blocking=True
+        )
+    assert err.value.translation_key == "no_device_selected"
+    getattr(mock_ratio_client.return_value, method).assert_not_awaited()
+
+
+@pytest.mark.parametrize("service", ["start_charge", "stop_charge", "set_schedule"])
+def test_services_yaml_offers_only_ratio_devices(service: str) -> None:
+    """``target:`` would offer entities and areas that the schema rejects."""
+    spec = load_yaml_dict(
+        str(Path(services_module.__file__).with_name("services.yaml"))
+    )
+    definition = spec[service]
+    assert "target" not in definition
+    field = definition["fields"]["device_id"]
+    assert field["required"] is True
+    assert field["selector"] == {"device": {"integration": DOMAIN, "multiple": True}}
+
+
+# ---------------------------------------------------------------------------
+# Auth errors and naive datetimes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("service", "data", "patched", "response"),
+    [
+        ("add_vehicle", {"vehicle_name": "x"}, "add_vehicle", True),
+        ("remove_vehicle", {"vehicle_id": "v"}, "remove_vehicle", False),
+        (
+            "import_session_history",
+            {"begin_time": "2026-01-01 00:00:00"},
+            None,
+            False,
+        ),
+    ],
+)
+async def test_auth_error_is_reported_as_command_failed(
+    hass: HomeAssistant,
+    setup_integration: MockConfigEntry,
+    mock_ratio_client: MagicMock,
+    service: str,
+    data: dict,
+    patched: str | None,
+    response: bool,
+) -> None:
+    error = RatioAuthError("rejected")
+    history = setup_integration.runtime_data.history_coordinator
+    if patched:
+        getattr(mock_ratio_client.return_value, patched).side_effect = error
+
+    with (
+        patch.object(history, "async_import_window", AsyncMock(side_effect=error)),
+        pytest.raises(HomeAssistantError) as err,
+    ):
+        await hass.services.async_call(
+            DOMAIN, service, data, blocking=True, return_response=response
+        )
+    assert err.value.translation_key == "command_failed"
+
+
+async def test_import_session_history_reads_naive_times_in_ha_timezone(
+    hass: HomeAssistant,
+    setup_integration: MockConfigEntry,
+) -> None:
+    # Kolkata is UTC+05:30, which no test runner's process timezone matches by
+    # accident; aware values keep their own offset.
+    await hass.config.async_set_time_zone("Asia/Kolkata")
+    history = setup_integration.runtime_data.history_coordinator
+
+    with patch.object(
+        history, "async_import_window", AsyncMock(return_value={})
+    ) as window:
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_IMPORT_SESSION_HISTORY,
+            {
+                "begin_time": "2026-01-01 12:00:00",
+                "end_time": "2026-01-02T12:00:00+00:00",
+            },
+            blocking=True,
+        )
+
+    sent = window.await_args.kwargs
+    assert (
+        sent["begin_time"].timestamp()
+        == datetime(2026, 1, 1, 6, 30, tzinfo=UTC).timestamp()
+    )
+    assert sent["end_time"] == datetime(2026, 1, 2, 12, 0, tzinfo=UTC)

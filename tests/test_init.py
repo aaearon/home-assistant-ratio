@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
+import gc
+from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from aioratio.exceptions import RatioAuthError
+from aioratio.exceptions import RatioAuthError, RatioRateLimitError
+from aioratio.models import ChargerOverview
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
 
 from custom_components.ratio.const import DOMAIN
 
@@ -44,7 +53,7 @@ async def test_setup_entry_calls_async_setup_services(hass: HomeAssistant) -> No
 
     hist_instance = MagicMock()
     hist_instance.async_load = AsyncMock()
-    hist_instance.async_config_entry_first_refresh = AsyncMock()
+    hist_instance.async_refresh = AsyncMock()
 
     with (
         patch("custom_components.ratio.RatioClient", return_value=client),
@@ -243,3 +252,86 @@ async def test_async_remove_entry_when_token_missing(hass: HomeAssistant) -> Non
 
     # Must not raise.
     await async_remove_entry(hass, entry)
+
+
+# ---------------------------------------------------------------------------
+# Real-setup tests: multiple accounts and the background history refresh.
+# ---------------------------------------------------------------------------
+
+
+async def test_services_survive_until_last_entry_unloads(
+    hass: HomeAssistant, mock_ratio_client: MagicMock
+) -> None:
+    """Unloading one account must not remove the services of the other."""
+    first = MockConfigEntry(
+        domain=DOMAIN, unique_id="a@b.c", data={"email": "a@b.c", "password": "x"}
+    )
+    second = MockConfigEntry(
+        domain=DOMAIN, unique_id="d@e.f", data={"email": "d@e.f", "password": "x"}
+    )
+    first.add_to_hass(hass)
+    second.add_to_hass(hass)
+    # Setting up the component loads every entry of the domain.
+    assert await hass.config_entries.async_setup(first.entry_id)
+    await hass.async_block_till_done()
+    assert second.state is ConfigEntryState.LOADED
+
+    assert await hass.config_entries.async_unload(first.entry_id)
+    assert hass.services.has_service(DOMAIN, "start_charge")
+
+    assert await hass.config_entries.async_unload(second.entry_id)
+    assert not hass.services.has_service(DOMAIN, "start_charge")
+
+
+async def test_failed_first_history_refresh_is_handled_and_retried(
+    hass: HomeAssistant,
+    mock_ratio_client: MagicMock,
+) -> None:
+    """A failing first history poll must be logged, not left unretrieved."""
+    client = mock_ratio_client.return_value
+    client.chargers_overview.return_value = [
+        ChargerOverview.from_dict({"serialNumber": "SN001"})
+    ]
+
+    async def _rate_limited(*args: object, **kwargs: object) -> None:
+        await asyncio.sleep(0)  # suspend, as real I/O would
+        raise RatioRateLimitError("429", status=429)
+
+    client.session_history.side_effect = _rate_limited
+    # asyncio reports an unretrieved task exception through the loop handler.
+    unhandled: list[str] = []
+    hass.loop.set_exception_handler(lambda _loop, ctx: unhandled.append(ctx["message"]))
+    entry = _make_config_entry(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    gc.collect()
+
+    assert unhandled == []
+    calls = client.session_history.await_count
+    assert calls >= 1
+
+    interval = entry.runtime_data.history_coordinator.update_interval
+    assert interval is not None
+    async_fire_time_changed(hass, dt_util.utcnow() + interval + timedelta(seconds=1))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert client.session_history.await_count > calls
+
+    await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_first_history_refresh_auth_error_starts_reauth(
+    hass: HomeAssistant,
+    mock_ratio_client: MagicMock,
+) -> None:
+    client = mock_ratio_client.return_value
+    client.chargers_overview.return_value = [
+        ChargerOverview.from_dict({"serialNumber": "SN001"})
+    ]
+    client.session_history.side_effect = RatioAuthError("rejected")
+    entry = _make_config_entry(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    flows = hass.config_entries.flow.async_progress()
+    assert [f["context"]["source"] for f in flows] == ["reauth"]
+    await hass.config_entries.async_unload(entry.entry_id)
