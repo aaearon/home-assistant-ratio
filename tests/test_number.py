@@ -1101,6 +1101,27 @@ async def test_a_leftover_old_value_does_not_confirm_a_reverted_write(clock) -> 
 
 
 @pytest.mark.asyncio
+async def test_a_value_changed_elsewhere_does_not_suppress_a_repeat(clock) -> None:
+    """The app, or the cloud's own clamping, changed the value after our write.
+
+    10 was never held or requested here before the write, so reading it cannot
+    be a leftover: the repeat of 16 is a real change.
+    """
+    entity, client = _number(20.0)
+    await entity.async_set_native_value(16.0)
+    _read(entity, 10.0)
+
+    await entity.async_set_native_value(16.0)
+    assert _written(client) == [16, 16]
+
+    # That 10 now predates the latest write, so a controller re-sending its
+    # target every few seconds does not PUT on every tick.
+    _read(entity, 10.0)
+    await entity.async_set_native_value(16.0)
+    assert _written(client) == [16, 16]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("value", [16.0, 20.0])
 async def test_after_a_failed_write_nothing_suppresses_the_next(clock, value) -> None:
     """A timed-out PUT may have landed: both 16 and 20 could be the truth."""
