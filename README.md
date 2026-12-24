@@ -252,7 +252,7 @@ Related: a number write that requests the value the entity already reports (#66)
 
 - One `DataUpdateCoordinator` per config entry (account). All entities for all chargers under that account share it. Each poll calls `chargers_overview()` plus `vehicles()` and per-charger `user_settings`, `solar_settings`, `diagnostics`, and `ocpp_settings` in parallel; CPMS options are refreshed at most every 10 minutes. A failed secondary fetch keeps its previous value, and while those are backing off after a rate limit only the overview is polled. Entities select their slice from the aggregated `RatioData` snapshot. On a graced cycle (#88) that snapshot is the previous poll's data, unchanged, with `last_update_stale = True` set on the coordinator; such a cycle carries no fresh read, so it does not confirm a pending number write (#69). A charger is forgotten (stored settings and preferred vehicle) only after 10 consecutive non-empty overviews without it.
 - A second `RatioHistoryCoordinator`, also per config entry, polls `session_history()` every 5 minutes (less often while rate limited) to feed `ratio:energy_<serial>` statistics and the last-session sensors. A session that arrives for an hour at or before the last one written is merged in and the later cumulative sums are recalculated. It shares the same retry-once-then-grace-once behaviour (#88), but grace is a whole-update decision: if any one charger's fetch fails transiently (after its own retry), the entire cycle returns the previous cached sessions dict unchanged for every charger, rather than saving a partial update for the chargers that did succeed.
-- Token storage uses `aioratio.JsonFileTokenStore` rooted at `hass.config.path(".storage/ratio_<entry_id>.tokens")`. The Cognito DeviceKey/DeviceGroupKey/DevicePassword are persisted alongside the access/refresh tokens so subsequent restarts use the DEVICE_SRP_AUTH fast-path without re-prompting.
+- Token storage uses `aioratio.JsonFileTokenStore` rooted at `hass.config.path(".storage/ratio_<entry_id>.tokens")`. The access and refresh tokens survive a restart, so Home Assistant refreshes them instead of logging in again. Cognito device metadata is stored too when Cognito issues it; device tracking was disabled when checked on 2026-12-24.
 - On `RatioAuthError` during initial login, the overview poll or the history poll, HA triggers reauth and prompts for a new password. A rejection from a settings, vehicle, diagnostics or OCPP fetch keeps the previous value instead, and a rejected command raises an error and schedules a refresh that re-checks the credentials. If setup fails after the client has connected, the client session is cleaned up before re-raising.
 
 ## Known limitations
@@ -280,7 +280,7 @@ Related: a number write that requests the value the entity already reports (#66)
 ### Authentication errors
 
 - **"Invalid email or password"** during setup: verify you can sign in with the same credentials in the Ratio mobile app.
-- **Reauth prompted after working**: the Ratio cloud tokens expired and could not be refreshed. Re-enter your password when prompted. This can happen after extended cloud outages or password changes.
+- **Reauth prompted after working**: the Ratio cloud tokens expired and could not be refreshed. Re-enter your password when prompted. This can happen after a password change. An outage of the login service does not trigger it.
 
 ### Stale or missing data
 
