@@ -15,6 +15,8 @@ from aioratio.exceptions import (
     RatioAuthError,
     RatioBleConnectionError,
     RatioBleError,
+    RatioBleProtocolError,
+    RatioBleUnsupportedCommandError,
     RatioConnectionError,
     RatioRateLimitError,
 )
@@ -501,6 +503,16 @@ async def _handle_reconfigure_wifi(hass: HomeAssistant, call: ServiceCall) -> No
         await coordinator.run_wifi_command(_run)
     except ServiceValidationError:
         raise
+    except (RatioBleProtocolError, RatioBleUnsupportedCommandError) as err:
+        # The charger answered: the command failed, not the connection.
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="command_failed",
+            translation_placeholders={
+                "command": SERVICE_RECONFIGURE_WIFI,
+                "error": str(err),
+            },
+        ) from err
     except (RatioBleConnectionError, RatioBleError, BleakError) as err:
         raise ServiceValidationError(
             translation_domain=DOMAIN,
