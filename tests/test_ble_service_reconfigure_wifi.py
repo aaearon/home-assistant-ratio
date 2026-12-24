@@ -6,7 +6,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aioratio.ble.models.wifi import WifiAccessPoint
-from aioratio.exceptions import RatioBleConnectionError, RatioBleError
+from aioratio.exceptions import (
+    RatioBleConnectionError,
+    RatioBleError,
+    RatioBleProtocolError,
+    RatioBleUnsupportedCommandError,
+)
 from bleak.exc import BleakError
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
@@ -239,3 +244,42 @@ async def test_reconfigure_wifi_connect_failed(
         )
 
     assert exc_info.value.translation_key == "ble_connect_failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["wifi_scan", "wifi_connect"])
+@pytest.mark.parametrize(
+    "error_type", [RatioBleProtocolError, RatioBleUnsupportedCommandError]
+)
+async def test_reconfigure_wifi_rejection_is_not_a_connection_failure(
+    hass: HomeAssistant,
+    device_registry: dr.DeviceRegistry,
+    setup_integration: MockConfigEntry,
+    error_type: type[RatioBleError],
+    step: str,
+) -> None:
+    """The charger answered, so do not blame the Bluetooth connection."""
+    entry = setup_integration
+    device = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, "SN007")},
+    )
+    ble_client = _make_ble_client_mock(scan_result=[_make_wifi_ap("TargetNet")])
+    getattr(ble_client, step).side_effect = error_type("charger rejected it")
+    entry.runtime_data.ble_coordinators = {
+        "SN007": _make_ble_coordinator("SN007", ble_client=ble_client)
+    }
+
+    with pytest.raises(ServiceValidationError) as exc_info:
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_RECONFIGURE_WIFI,
+            {"device_id": device.id, "ssid": "TargetNet", "password": "pw"},
+            blocking=True,
+        )
+
+    assert exc_info.value.translation_key == "command_failed"
+    assert exc_info.value.translation_placeholders == {
+        "command": "reconfigure_wifi",
+        "error": "charger rejected it",
+    }

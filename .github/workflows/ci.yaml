@@ -30,7 +30,7 @@ jobs:
       # they cannot coexist. mypy 1.18.2 has no librt dependency, hence the pin.
       # pycares 5.x breaks aiodns at import time (AttributeError: module
       # 'pycares' has no attribute 'ares_query_a_result'), hence pycares<5.
-      - run: pip install mypy==1.18.2 pytest-homeassistant-custom-component==0.13.294 aioratio[ble]==0.13.0 aiousbwatcher "pycares<5"
+      - run: pip install mypy==1.18.2 pytest-homeassistant-custom-component==0.13.294 aioratio[ble]==0.14.0 aiousbwatcher "pycares<5"
       - run: mypy custom_components/ratio/
 
   pytest:
@@ -43,7 +43,7 @@ jobs:
           python-version: "3.13"
       # See the mypy job above for why pytest-homeassistant-custom-component
       # is pinned to 0.13.294 and pycares to <5.
-      - run: pip install pytest-homeassistant-custom-component==0.13.294 aioratio[ble]==0.13.0 aiousbwatcher "pycares<5"
+      - run: pip install pytest-homeassistant-custom-component==0.13.294 aioratio[ble]==0.14.0 aiousbwatcher "pycares<5"
       - run: pytest --cov-fail-under=92
 
   hassfest:
