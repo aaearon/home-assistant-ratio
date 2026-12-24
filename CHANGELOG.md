@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **Requires `aioratio` 0.14.0** (was 0.13.0).
 - **Behaviour change: an empty device list is now an error** for `ratio.start_charge`, `ratio.stop_charge` and `ratio.set_schedule`, instead of doing nothing.
 - **Behaviour change: those three actions show a Ratio device picker** in the UI. Entities and areas, which were always rejected, are no longer offered. Existing `device_id` under `target:` or `data:` keeps working.
 - **Behaviour change: `select.active_vehicle` has a `None` option** that clears the preference, and shows it instead of `unknown` when nothing is preferred and no session vehicle is reported.
@@ -27,6 +28,12 @@ All notable changes to this project will be documented in this file.
 - **A failed first session-history poll is logged, or starts re-authentication,** instead of leaving an unhandled task error.
 - **Re-authentication, reconfiguration and enabling Bluetooth reload the integration once**, not twice.
 - **Diagnostics downloads redact vehicle names and IDs and the OCPP operator name.**
+- **Re-authentication no longer loops when Cognito has forgotten the stored device.** Every login failed and entering the credentials again did not help; the device is now registered again automatically.
+- **A login-service outage or throttling no longer asks for new credentials.**
+- **`ratio.reconfigure_wifi` sends the password in the format the Ratio app uses**, waits up to 45 s for the charger to join, and reports an error when the charger rejects the network instead of reporting success. The password format has not been confirmed on hardware.
+- **`ratio.ble_probe` reports an error** when the charger rejects the sensor read.
+- **The Bluetooth connection is released** after the charger drops it, and when the integration unloads while connecting.
+- **A charge session without a charger serial no longer blocks the history import.**
 
 ## [0.16.2] — 2026-09-20
 

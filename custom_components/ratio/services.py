@@ -479,9 +479,7 @@ async def _handle_reconfigure_wifi(hass: HomeAssistant, call: ServiceCall) -> No
         )
 
     ssid: str = call.data["ssid"]
-    # aioratio.wifi_connect emits a RuntimeWarning whenever password is not
-    # None (including ""), so pass None for open networks rather than the
-    # empty string the service schema would otherwise yield.
+    # aioratio.wifi_connect takes None for an open network.
     password: str | None = call.data.get("password") or None
 
     async def _run(client: BleClient) -> None:
