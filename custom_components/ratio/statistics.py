@@ -182,6 +182,10 @@ def merge_rows(
     earlier; they restore hours whose rows the recorder lost. ``last_hour_ts``
     is the last hour the store knows it wrote, and ``starting_total`` the total
     that includes ``known`` but not ``new``.
+
+    The last returned ``total`` is always ``starting_total`` plus ``new``.
+    Versions up to 0.16.2 left rows whose ``state`` or ``sum`` is wrong while
+    that total is right, so it is never recomputed from the rows.
     """
     added = _hourly_energy(new)
     first = min(added)
@@ -192,23 +196,13 @@ def merge_rows(
         if first <= hour <= last_hour_ts and hour not in energy
     }
 
-    before = [row for row in rows if row.start_ts < first]
-    if before:
-        total = before[-1].total
-    elif rows:
-        # Keep whatever offset the series starts with.
-        total = rows[0].total - rows[0].state
-        total -= sum(wh for hour, wh in lost.items() if hour < rows[0].start_ts)
-    else:
-        total = starting_total - sum(lost.values())
-    total = max(total, 0.0)
-
     energy |= lost
     for hour, wh in added.items():
         # A row past the last known hour was written just before a crash lost
         # the bookkeeping, so its sessions are in ``new`` again: replace it.
         energy[hour] = wh + (energy.get(hour, 0.0) if hour <= last_hour_ts else 0.0)
 
+    total = max(starting_total + sum(added.values()) - sum(energy.values()), 0.0)
     merged: list[HourRow] = []
     for hour in sorted(energy):
         total += energy[hour]

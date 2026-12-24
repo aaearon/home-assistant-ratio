@@ -315,7 +315,9 @@ class _RatioNumberBase(CoordinatorEntity[RatioCoordinator], NumberEntity):
           not yet confirmed. While one exists the cache is known-stale and must
           not be consulted at all: with a cache of 16 and a pending 20, a
           request for 16 is a real change, not a no-op. Only a repeat of a
-          target the cloud accepted, within the time limit, is suppressed.
+          target the cloud accepted, within the time limit, is suppressed, and
+          only while the reported value can predate the write. Any other value
+          means something else changed the setting since.
         * The **cached value**. Only a finite number can be compared
           (``aioratio`` parses the value with a bare ``float()`` and
           ``_bounds()`` checks the finiteness of the limits, not the value, so
@@ -331,6 +333,7 @@ class _RatioNumberBase(CoordinatorEntity[RatioCoordinator], NumberEntity):
                 self._pending_accepted
                 and not self._pending_expired()
                 and self._pending_target == validated
+                and self.native_value in {validated, *self._superseded}
             )
         current = self.native_value
         if current is None or not math.isfinite(current):
@@ -340,10 +343,11 @@ class _RatioNumberBase(CoordinatorEntity[RatioCoordinator], NumberEntity):
     def _mark_pending(self, target: int) -> None:
         """Record ``target`` as written; called before the PUT is sent."""
         if self._pending_target is None:
-            current = self.native_value
-            self._superseded = set() if current is None else {current}
+            self._superseded = set()
         elif self._pending_target != target:
             self._superseded.add(self._pending_target)
+        if (current := self.native_value) is not None:
+            self._superseded.add(current)
         self._last_settings = self._settings()
         self._pending_target = target
         self._pending_accepted = False

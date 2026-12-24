@@ -38,7 +38,11 @@ from custom_components.ratio.coordinator import (
     RatioData,
     RatioHistoryCoordinator,
 )
-from custom_components.ratio.statistics import build_metadata, statistic_id_for
+from custom_components.ratio.statistics import (
+    async_get_last_sum,
+    build_metadata,
+    statistic_id_for,
+)
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -662,6 +666,47 @@ async def test_late_session_rebuilds_the_later_rows(
         assert await _read_rows(hass, serial) == expected
         await cloud.poll(_session("last", serial, _top_of_hour(0), 100))
         assert (await _read_rows(hass, serial))[_top_of_hour(0)] == (100, 12300)
+
+
+@pytest.mark.parametrize("begins", ["same_hour", "earlier_hour"])
+async def test_rebuild_keeps_the_total_of_rows_from_an_older_version(
+    hass: HomeAssistant,
+    async_test_recorder: RecorderInstanceContextManager,
+    begins: str,
+) -> None:
+    """Versions up to 0.16.2 stored only the second of two sessions imported
+    separately for one hour as its ``state``, next to a correct ``sum``.
+
+    Rebuilding from ``state`` alone would drop the first one from the total.
+    """
+    async with async_test_recorder(hass):
+        serial = "OLDROW"
+        cloud = _Cloud(hass, serial)
+        h5, h3, h2 = (_top_of_hour(h) for h in (5, 3, 2))
+        await cloud.poll(_session("p", serial, h5, 2000))
+        await cloud.poll(_session("a", serial, h2, 3000))
+        # What 0.16.2 left behind after a separate 500 Wh session in that hour.
+        await async_wait_recording_done(hass)
+        async_add_external_statistics(
+            hass,
+            build_metadata(serial),
+            [
+                {
+                    "start": dt_util.utc_from_timestamp(h2),
+                    "state": 500.0,
+                    "sum": 5500.0,
+                }
+            ],
+        )
+        cloud.coord._running_total[serial] = 5500.0
+
+        new_begin = h2 + 1800 if begins == "same_hour" else h3
+        await cloud.poll(_session("new", serial, new_begin, 700))
+
+        await async_wait_recording_done(hass)
+        last = await async_get_last_sum(hass, serial)
+        assert last == 6200
+        assert cloud.coord._running_total[serial] == 6200
 
 
 async def test_late_session_before_the_first_row(
