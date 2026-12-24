@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.17.0] — 2026-12-24
+
 ### Changed
 
 - **Requires `aioratio` 0.14.0** (was 0.13.0).
